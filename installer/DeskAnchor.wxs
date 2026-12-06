@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="6C9402C3-BDE5-4B72-9A14-0123$(var.VersionKey)" Name="DeskAnchor" Language="1033" Version="$(var.Version)"
+           Manufacturer="DeskAnchor" UpgradeCode="ACFE7A77-193A-4769-BF4C-F30E4F33ECE5">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited"/>
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of DeskAnchor is already installed."/>
+    <MediaTemplate EmbedCab="yes"/>
+    <Icon Id="DeskAnchor.ico" SourceFile="$(var.IconPath)"/>
+    <Property Id="ARPPRODUCTICON" Value="DeskAnchor.ico"/>
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Xzillion/DeskAnchor"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="UserPrograms" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="DeskAnchor">
+            <Component Id="Application" Guid="BB48B2DC-D309-4A53-930C-91957BA41A04" Win64="yes">
+              <File Id="DeskAnchorExe" Name="DeskAnchor.exe" Source="$(var.Executable)" Checksum="yes"/>
+              <RegistryValue Root="HKCU" Key="Software\DeskAnchor\Installer" Name="InstallPath"
+                             Type="string" Value="[INSTALLFOLDER]" KeyPath="yes"/>
+              <RemoveFolder Id="RemoveApplicationFolder" On="uninstall"/>
+              <RemoveFolder Id="RemoveEmptyProgramsFolder" Directory="UserPrograms" On="uninstall"/>
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="MenuEntry" Guid="6180F513-A813-4810-8F38-6213F6800E68" Win64="yes">
+          <Shortcut Id="StartMenuLink" Name="DeskAnchor" Target="[INSTALLFOLDER]DeskAnchor.exe" WorkingDirectory="INSTALLFOLDER"/>
+          <RegistryValue Root="HKCU" Key="Software\DeskAnchor\Installer" Name="StartMenu"
+                         Type="integer" Value="1" KeyPath="yes"/>
+        </Component>
+      </Directory>
+    </Directory>
+    <Feature Id="DesktopOrganizer" Title="DeskAnchor" Level="1">
+      <ComponentRef Id="Application"/>
+      <ComponentRef Id="MenuEntry"/>
+    </Feature>
+    <CustomAction Id="RemoveUserIntegration" FileKey="DeskAnchorExe" ExeCommand="--remove-integration"
+                  Execute="deferred" Impersonate="yes" Return="check"/>
+    <InstallExecuteSequence>
+      <Custom Action="RemoveUserIntegration" Before="RemoveFiles">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND ?Application=3 AND $Application=2</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

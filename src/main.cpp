@@ -1,0 +1,725 @@
+#include "store.hpp"
+#include "frames.hpp"
+#include "editor.hpp"
+#include "drop.hpp"
+#include "app.hpp"
+#include "integration.hpp"
+#include <uxtheme.h>
+#include <deque>
+
+namespace {
+constexpr UINT shellEvent=WM_APP+1, trayEvent=WM_APP+2, desktopMoved=WM_APP+3;
+constexpr UINT settle=1, recheck=2;
+HWND mainWindow{}, watchedView{};
+HWINEVENTHOOK moveHook{}, dragHook{};
+HWINEVENTHOOK captureHook{};
+DWORD watchedProcess{};
+UINT taskbarMessage{};
+ULONG shellWatch{};
+NOTIFYICONDATAW tray{};
+std::map<int,HICON> appIcons;
+bool trayReady{},busy{},dirty{};
+int retry{};
+Desktop desktop;
+Settings committed,draft;
+Frames frames;
+Integration integration;
+UINT launchMessage{};
+std::deque<POINT> quickRequests;
+constexpr UINT quickTimer=17;
+std::map<wstring,int> shellImages;
+DropSurface drops;
+layout::Result visibleLayout;
+vector<layout::Rect> looseCells;
+struct PendingDrop { int group=-1,slot=-1;vector<wstring> keys; };
+PendingDrop pendingDrop;
+int hoverGroup=-1,hoverSlot=-1;
+constexpr UINT previewMessage=WM_APP+11,acceptMessage=WM_APP+12;
+struct ContainerPosition {int id=-1;POINT origin{},cursor{};bool finish=false,resizing=false;};
+ContainerPosition pendingPosition;
+constexpr UINT positionTimer=15;
+constexpr UINT commitTimer=16;
+bool arrange(Settings next,bool persist,bool useDraft);
+
+HWND control(int id){return GetDlgItem(mainWindow,id);}
+void status(const wstring& s){SetDlgItemTextW(mainWindow,STATUS,s.c_str());}
+void schedule(int ms=550){if(committed.active) SetTimer(mainWindow,settle,ms,nullptr);}
+void CALLBACK winEvent(HWINEVENTHOOK,DWORD event,HWND h,LONG object,LONG,DWORD,DWORD) {
+    if(committed.active && (event==EVENT_SYSTEM_CAPTURESTART || event==EVENT_SYSTEM_DRAGDROPSTART) &&
+       (h==watchedView || (h && GetAncestor(h,GA_ROOT)==GetAncestor(watchedView,GA_ROOT))) &&
+       (GetAsyncKeyState(VK_LBUTTON)&0x8000)) {
+        PostMessageW(mainWindow,DropSurface::armMessage,0,0);return;
+    }
+    if(!mainWindow || !committed.active || (h!=watchedView && event!=EVENT_SYSTEM_DRAGDROPEND)) return;
+    if(event==EVENT_OBJECT_LOCATIONCHANGE && object!=OBJID_CLIENT) return;
+    PostMessageW(mainWindow,desktopMoved,0,0);
+}
+void watch(HWND view) {
+    DWORD pid{}; GetWindowThreadProcessId(view,&pid);
+    watchedView=view;
+    if(pid==watchedProcess) return;
+    if(moveHook) UnhookWinEvent(moveHook);
+    if(dragHook) UnhookWinEvent(dragHook);
+    if(captureHook)UnhookWinEvent(captureHook);
+    watchedProcess=pid;
+    moveHook=SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE,nullptr,winEvent,pid,0,WINEVENT_OUTOFCONTEXT);
+    dragHook=SetWinEventHook(EVENT_SYSTEM_DRAGDROPSTART,EVENT_SYSTEM_DRAGDROPEND,nullptr,winEvent,pid,0,WINEVENT_OUTOFCONTEXT);
+    captureHook=SetWinEventHook(EVENT_SYSTEM_CAPTURESTART,EVENT_SYSTEM_CAPTURESTART,nullptr,winEvent,pid,0,WINEVENT_OUTOFCONTEXT);
+}
+int groupId() {
+    int row=static_cast<int>(SendMessageW(control(GROUPS),LB_GETCURSEL,0,0));
+    return row<0?-1:static_cast<int>(SendMessageW(control(GROUPS),LB_GETITEMDATA,row,0));
+}
+auto groupBy(int id) {
+    return std::find_if(draft.groups.begin(),draft.groups.end(),[&](auto& g){return g.id==id;});
+}
+vector<wstring> selected() {
+    vector<wstring> keys;
+    for(int row=-1;(row=ListView_GetNextItem(control(ICONS),row,LVNI_SELECTED))>=0;)
+        if(static_cast<size_t>(row)<desktop.icons.size()) keys.push_back(desktop.icons[row].key);
+    return keys;
+}
+void buttons() {
+    int id=groupId(); bool has=ListView_GetSelectedCount(control(ICONS))>0;
+    EnableWindow(control(EDITGROUP),id>0);
+    EnableWindow(control(DELGROUP),id>0);
+    EnableWindow(control(ASSIGN),has && id>0);
+    EnableWindow(control(EXCLUDE),has);
+    EnableWindow(control(AUTORESET),has && draft.automatic);
+    EnableWindow(control(PAUSEFIX),committed.active);
+}
+void populate(int focus=-1,const vector<wstring>& select={}) {
+    auto list=control(ICONS),groups=control(GROUPS);
+    std::set<wstring> selection(select.begin(),select.end());
+    if(focus<0) focus=groupId();
+    SendMessageW(list,WM_SETREDRAW,FALSE,0); SendMessageW(groups,WM_SETREDRAW,FALSE,0);
+    ListView_DeleteAllItems(list); SendMessageW(groups,LB_RESETCONTENT,0,0);
+    std::map<int,int> counts;
+    for(size_t i=0;i<desktop.icons.size();++i) {
+        auto& icon=desktop.icons[i]; int id=desktop.groupOf(icon,draft);
+        auto g=groupBy(id); ++counts[id];
+        LVITEMW item{}; item.mask=LVIF_TEXT; item.iItem=static_cast<int>(i); item.pszText=icon.name.data();
+        auto cached=shellImages.find(icon.key);
+        if(cached==shellImages.end()) {
+            SHFILEINFOW info{};
+            auto images=SHGetFileInfoW(reinterpret_cast<LPCWSTR>(icon.pidl.get()),0,&info,sizeof(info),SHGFI_PIDL|SHGFI_SYSICONINDEX|SHGFI_SMALLICON);
+            if(images){
+                if(!ListView_GetImageList(list,LVSIL_SMALL))ListView_SetImageList(list,reinterpret_cast<HIMAGELIST>(images),LVSIL_SMALL);
+                cached=shellImages.emplace(icon.key,info.iIcon).first;
+            }
+        }
+        if(cached!=shellImages.end()){item.mask|=LVIF_IMAGE;item.iImage=cached->second;}
+        ListView_InsertItem(list,&item);
+        const wchar_t* name=g==draft.groups.end()?L"未分组":g->name.c_str();
+        ListView_SetItemText(list,i,1,const_cast<wchar_t*>(name));
+        if(selection.count(icon.key)) ListView_SetItemState(list,i,LVIS_SELECTED,LVIS_SELECTED);
+    }
+    for(auto& g:draft.groups) {
+        if(g.id<100 && !draft.automatic && !counts[g.id]) continue;
+        wstring name=g.name+L"   ("+std::to_wstring(counts[g.id])+L")";
+        auto row=SendMessageW(groups,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(name.c_str()));
+        SendMessageW(groups,LB_SETITEMDATA,row,g.id);
+        if(g.id==focus) SendMessageW(groups,LB_SETCURSEL,row,0);
+    }
+    if(!SendMessageW(groups,LB_GETCOUNT,0,0)){
+        auto row=SendMessageW(groups,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"还没有桌面容器"));
+        SendMessageW(groups,LB_SETITEMDATA,row,0);
+    }
+    if(groupId()<0) SendMessageW(groups,LB_SETCURSEL,0,0);
+    SendMessageW(list,WM_SETREDRAW,TRUE,0); SendMessageW(groups,WM_SETREDRAW,TRUE,0);
+    InvalidateRect(list,nullptr,TRUE); InvalidateRect(groups,nullptr,TRUE);
+    InvalidateRect(control(SIDEPREVIEW),nullptr,FALSE);InvalidateRect(control(HEADER),nullptr,FALSE);
+    CheckDlgButton(mainWindow,AUTOMATIC,draft.automatic?BST_CHECKED:BST_UNCHECKED);
+    buttons();
+}
+void refresh() {
+    auto selection=selected();
+    desktop=Desktop::read(); watch(desktop.window); populate(groupId(),selection);
+}
+void changed(int focus,const vector<wstring>& keys) {
+    dirty=true; populate(focus,keys);
+    status(L"有待应用的更改。点击「应用布局设置」更新桌面。");
+}
+void editGroup(bool create,const POINT* quick=nullptr) {
+    auto keys=selected(); int id=groupId();
+    Editor e{};e.creating=create;
+    if(create) {
+        if(quick)desktop=Desktop::read();
+        id=100;
+        for(auto& g:draft.groups) id=std::max(id,g.id+1);
+        for(auto& g:committed.groups) id=std::max(id,g.id+1);
+        e.value={id,L"新容器",L"",4000,2000,3};
+        groupPalette(e.value,id-100);
+        if(committed.commonStyle)committed.commonStyle->apply(e.value);
+        auto used=[&](const Settings& s){return std::any_of(s.groups.begin(),s.groups.end(),[&](const auto& g){return g.name==e.value.name;});};
+        for(int n=2;used(committed)||used(draft);++n)e.value.name=L"新容器 "+std::to_wstring(n);
+        if(quick){
+            POINT p=*quick;ScreenToClient(desktop.window,&p);
+            for(const auto& screen:desktop.screens)if(layout::intersects(screen.area,{p.x,p.y,1,1})){
+                e.value.monitor=screen.id;e.value.x=layout::fraction(p.x-screen.area.x,screen.area.w);
+                e.value.y=layout::fraction(p.y-screen.area.y,screen.area.h);break;
+            }
+            // Allocate after all existing containers. Save the free spot the
+            // user actually sees, even after a second click at the same point.
+            auto trial=committed;trial.groups.push_back(e.value);
+            auto allocation=desktop.plan(trial);
+            if(!allocation.fits)throw Error{L"该工作区没有可容纳新容器的空位。"};
+            auto area=layout::screenFor(desktop.screens,e.value.monitor).area;
+            auto rect=allocation.frames.back().rect;
+            e.value.x=layout::fraction(rect.x-area.x,area.w);
+            e.value.y=layout::fraction(rect.y-area.y,area.h);
+        }
+    } else {
+        auto it=groupBy(id); if(it==draft.groups.end()) return;
+        e.value=*it;
+    }
+    if(!quick && !e.edit(mainWindow,desktop)) return;
+    if(create) {
+        auto insert=[&](Settings& s) {
+            auto at=std::find_if(s.groups.begin(),s.groups.end(),[](auto& g){return g.id<100;});
+            s.groups.insert(at,e.value);
+        };
+        Settings next=committed;insert(next);
+        if(!arrange(std::move(next),true,false))return;
+        insert(draft);draft.active=true;
+        populate(id,keys);
+        status(L"已创建「"+e.value.name+L"」。把桌面图标拖进容器即可。");
+        if(!quick && trayReady && !dirty && IsWindowVisible(mainWindow))ShowWindow(mainWindow,SW_MINIMIZE);
+        return;
+    } else *groupBy(id)=e.value;
+    changed(id,keys);
+}
+bool arrange(Settings next,bool manual,bool useDraft) {
+    auto d=Desktop::read(); watch(d.window);
+    auto plan=d.plan(next);
+    if(!plan.fits) {
+        if(!manual) {frames.clear();drops.clear();visibleLayout={};}
+        throw Error{L"当前工作区放不下所有分组。可调整每行数量、分组成员或显示器后再应用。"};
+    }
+    DWORD flags{}; check(d.view->GetCurrentFolderFlags(&flags),L"读取桌面排列选项失败");
+    bool disable=(flags&store::gridFlags) && !plan.moves.empty();
+    if(disable && !manual) throw Error{L"系统桌面排列选项已改变，点击「应用布局设置」重新启用定位。"};
+    if(disable && MessageBoxW(mainWindow,L"固定分组需要关闭桌面的自动排列和网格对齐。继续应用？撤销上次整理可还原这些选项。",
+        L"桌面排列选项",MB_YESNO|MB_ICONQUESTION)!=IDYES) return false;
+    next.active=true;
+    if(manual) store::backup(d,flags);
+    if(disable) check(d.view->SetCurrentFolderFlags(store::gridFlags,0),L"关闭桌面自动排列失败");
+    bool attemptedMove=false;
+    try {
+        frames.update(d,next,plan);
+        drops.update(d,plan);
+        attemptedMove=true;
+        d.move(plan.moves);
+        if(manual) store::save(next);
+    } catch(...) {
+        if(attemptedMove && manual) {
+            for(auto& m:plan.moves){m.to=d.icons[m.index].current;d.icons[m.index].current={INT_MIN,INT_MIN};}
+            try{d.move(plan.moves);}catch(...){}
+        }
+        if(disable) d.view->SetCurrentFolderFlags(store::gridFlags,flags&store::gridFlags);
+        drops.clear();frames.clear();visibleLayout={};schedule();throw;
+    }
+    if(manual)committed=next;
+    if(useDraft){draft=next;dirty=false;}
+    auto keys=selected();
+    for(auto m:plan.moves) d.icons[m.index].current=m.to;
+    desktop=std::move(d);
+    looseCells.clear();
+    for(auto& icon:desktop.icons)if(!desktop.groupOf(icon,next))
+        looseCells.push_back({icon.current.x-desktop.imageInset,icon.current.y,desktop.cell.x,desktop.cell.y});
+    visibleLayout=std::move(plan);
+    if(IsWindowVisible(mainWindow)) populate(groupId(),keys);
+    if(!dirty) status(L"已固定 "+std::to_wstring(visibleLayout.frames.size())+L" 个容器 · "+std::to_wstring(visibleLayout.moves.size())+L" 个图标");
+    buttons(); retry=0;
+    return true;
+}
+bool readDrop(IDataObject* data,vector<wstring>& keys,std::map<int,int>& members) {
+    if(!data || !committed.active || !IsWindowEnabled(mainWindow))return false;
+    ComPtr<IShellItemArray> items;
+    if(FAILED(SHCreateShellItemArrayFromDataObject(data,IID_PPV_ARGS(&items))))return false;
+    DWORD count=0;
+    if(FAILED(items->GetCount(&count)) || !count || count>desktop.icons.size())return false;
+    std::set<wstring> seen;
+    for(DWORD i=0;i<count;++i) {
+        ComPtr<IShellItem> item; PWSTR path=nullptr;
+        if(FAILED(items->GetItemAt(i,&item)) || FAILED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING,&path)))return false;
+        wstring key(path);CoTaskMemFree(path);
+        auto icon=std::find_if(desktop.icons.begin(),desktop.icons.end(),[&](auto& v){
+            return CompareStringOrdinal(key.c_str(),-1,v.key.c_str(),-1,TRUE)==CSTR_EQUAL;
+        });
+        if(icon==desktop.icons.end())return false;
+        if(seen.insert(icon->key).second){keys.push_back(icon->key);++members[desktop.groupOf(*icon,committed)];}
+    }
+    return !keys.empty();
+}
+void previewDrop(int group,int slot) {
+    try{frames.update(desktop,committed,visibleLayout,group,slot);}catch(const Error& e){status(e.message);}
+}
+void writeContainer(const layout::Group& value) {
+    Settings next=committed;
+    auto old=std::find_if(next.groups.begin(),next.groups.end(),[&](const auto& g){return g.id==value.id;});
+    if(old==next.groups.end())return;
+    auto before=*old;*old=value;
+    if(!arrange(std::move(next),true,false))return;
+    auto pending=groupBy(value.id);
+    if(pending!=draft.groups.end()){
+        auto merge=[&](auto member){if(before.*member!=value.*member)(*pending).*member=value.*member;};
+        using G=layout::Group;
+        merge(&G::x);merge(&G::y);merge(&G::monitor);merge(&G::name);merge(&G::rows);merge(&G::columns);
+        merge(&G::explicitGrid);merge(&G::border);merge(&G::background);merge(&G::transparency);merge(&G::borderWidth);
+    }
+    populate(value.id,selected());
+}
+void positionContainer(int id,POINT p,POINT cursor,bool finish,bool resizing) {
+    if(busy)return;
+    auto layout=visibleLayout;
+    auto f=std::find_if(layout.frames.begin(),layout.frames.end(),[&](auto& v){return v.group==id;});
+    if(f==layout.frames.end())return;
+    if(resizing){
+        auto cfg=committed;
+        auto& g=*std::find_if(cfg.groups.begin(),cfg.groups.end(),[&](auto& v){return v.id==id;});
+        UINT dpi=GetDpiForWindow(desktop.window);
+        int w=f->rect.w+p.x-f->rect.x-2*MulDiv(8,dpi,96);
+        int h=f->rect.h+p.y-f->rect.y-MulDiv(28,dpi,96)-MulDiv(8,dpi,96);
+        g.columns=std::clamp((w+desktop.cell.x/2)/desktop.cell.x,1,32);
+        g.rows=std::clamp((h+desktop.cell.y/2)/desktop.cell.y,1,32);g.explicitGrid=true;
+        busy=true;
+        try{
+            if(finish)writeContainer(g);
+            else{auto trial=desktop.plan(cfg);if(trial.fits)frames.update(desktop,cfg,trial);}
+        }catch(const Error& e){status(e.message);previewDrop(-1,-1);}
+        busy=false;return;
+    }
+    auto screen=std::find_if(desktop.screens.begin(),desktop.screens.end(),[&](auto& s){
+        return layout::intersects(s.area,{cursor.x,cursor.y,1,1});});
+    if(screen==desktop.screens.end()){if(finish)previewDrop(-1,-1);return;}
+    auto a=screen->area;
+    f->rect.x=std::clamp<int>(p.x,a.x,a.x+std::max(0,a.w-f->rect.w));
+    f->rect.y=std::clamp<int>(p.y,a.y,a.y+std::max(0,a.h-f->rect.h));
+    layout::Snap alignment{f->rect,{},{}};
+    if(!(GetKeyState(VK_SHIFT)&0x8000)){
+        auto dpi=GetDpiForWindow(desktop.window);
+        alignment=layout::snap(f->rect,id,a,visibleLayout.frames,MulDiv(10,dpi,96),MulDiv(8,dpi,96),looseCells);
+        f->rect=alignment.rect;
+    }
+    busy=true;
+    try {
+        if(!finish)frames.update(desktop,committed,layout,-1,-1,&alignment,a);
+        else for(auto g:committed.groups)if(g.id==id) {
+            g.monitor=screen->id;g.x=layout::fraction(f->rect.x-a.x,a.w);g.y=layout::fraction(f->rect.y-a.y,a.h);
+            writeContainer(g);break;
+        }
+    }catch(const Error& e){status(e.message);previewDrop(-1,-1);}
+    busy=false;
+}
+void queuePosition(int id,POINT p,POINT cursor,bool finish,bool resizing) {
+    if(id<0){pendingPosition={};KillTimer(mainWindow,positionTimer);return;}
+    if(pendingPosition.id<0)SetTimer(mainWindow,positionTimer,16,nullptr);
+    pendingPosition={id,p,cursor,finish,resizing};
+}
+void editDesktopContainer(int id) {
+    if(busy)return;
+    busy=true;
+    try {
+        for(auto g:committed.groups)if(g.id==id){
+            Editor e{};e.value=g;if(e.edit(mainWindow,desktop))writeContainer(e.value);break;
+        }
+    }catch(const Error& e){status(e.message);}
+    busy=false;
+}
+bool acceptDrop(int group,int slot,const vector<wstring>& keys) {
+    if(busy || !committed.active || keys.empty() || slot<0)return false;
+    Settings next=committed;
+    auto findGroup=[&](Settings& s){return std::find_if(s.groups.begin(),s.groups.end(),[&](auto& g){return g.id==group;});};
+    auto target=findGroup(next);
+    if(target==next.groups.end() || findGroup(draft)==draft.groups.end())return false;
+    std::set<wstring> incoming(keys.begin(),keys.end());
+    auto order=desktop.droppedOrder(committed,*target,slot,keys);
+    auto assign=[&](Settings& s) {
+        for(auto& g:s.groups){
+            if(g.id==group)g.order=order;
+            else g.order.erase(std::remove_if(g.order.begin(),g.order.end(),[&](auto& k){return incoming.count(k)!=0;}),g.order.end());
+        }
+        for(auto& k:keys)s.assigned[k]=group;
+    };
+    assign(next);
+    busy=true;
+    try {
+        bool ok=arrange(std::move(next),true,false);
+        if(ok){assign(draft);populate(group,keys);}
+        busy=false;return ok;
+    } catch(const Error& e) {
+        busy=false;status(e.message);
+        if(trayReady){auto note=tray;note.uFlags=NIF_INFO;wcscpy_s(note.szInfoTitle,L"图标未加入容器");
+            wcsncpy_s(note.szInfo,e.message.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&note);}
+        return false;
+    } catch(...){busy=false;throw;}
+}
+bool queueDrop(int group,int slot,const vector<wstring>& keys) {
+    if(pendingDrop.group!=-1 || !committed.active || group<0 || keys.empty())return false;
+    pendingDrop={group,slot,keys};
+    if(PostMessageW(mainWindow,acceptMessage,0,0))return true;
+    pendingDrop={};return false;
+}
+void queuePreview(int group,int slot) {
+    hoverGroup=group;hoverSlot=slot;PostMessageW(mainWindow,previewMessage,0,0);
+}
+void pause() {
+    Settings next=committed; next.active=false; store::save(next);
+    committed=next; draft.active=false;
+    KillTimer(mainWindow,settle); KillTimer(mainWindow,recheck);
+    drops.clear();frames.clear();visibleLayout={};buttons();status(L"已暂停固定，图标保留在当前位置。");
+}
+HICON appIcon(int pixels) {
+    auto& icon=appIcons[pixels];
+    if(!icon)icon=static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(ID_ICON),IMAGE_ICON,pixels,pixels,0));
+    return icon;
+}
+void windowIcons(HWND h) {
+    auto dpi=GetDpiForWindow(h);
+    SendMessageW(h,WM_SETICON,ICON_BIG,reinterpret_cast<LPARAM>(appIcon(GetSystemMetricsForDpi(SM_CXICON,dpi))));
+    SendMessageW(h,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(appIcon(GetSystemMetricsForDpi(SM_CXSMICON,dpi))));
+}
+void addTray() {
+    tray={}; tray.cbSize=sizeof(tray); tray.hWnd=mainWindow; tray.uID=1;
+    tray.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP; tray.uCallbackMessage=trayEvent;
+    tray.hIcon=appIcon(GetSystemMetricsForDpi(SM_CXSMICON,GetDpiForSystem()));
+    wcscpy_s(tray.szTip,L"桌面分组 · 双击打开");
+    trayReady=Shell_NotifyIconW(NIM_ADD,&tray)!=FALSE;
+}
+void show() {
+    ShowWindow(mainWindow,SW_RESTORE); SetForegroundWindow(mainWindow);
+    refresh();
+}
+void unifiedStyle() {
+    Editor editor{};editor.styleOnly=true;
+    auto current=groupBy(groupId());
+    editor.value=current==draft.groups.end()?layout::Group{100,L"",L"",0,0,3}:*current;
+    editor.value.name=L"样式预览";
+    if(committed.commonStyle)committed.commonStyle->apply(editor.value);
+    if(!editor.edit(mainWindow,desktop))return;
+    auto style=Appearance::from(editor.value);
+    Settings next=committed;next.styleAll(style);
+    try {
+        if(committed.active)frames.update(desktop,next,visibleLayout);
+        store::save(next);
+    }catch(...){if(committed.active)previewDrop(-1,-1);throw;}
+    committed=std::move(next);draft.styleAll(style);
+    populate(groupId(),selected());
+    status(L"容器样式已统一。新建容器将使用此样式。");
+}
+void removeGroup(Settings& s,int id) {
+    s.groups.erase(std::remove_if(s.groups.begin(),s.groups.end(),[&](const auto& g){return g.id==id;}),s.groups.end());
+    for(auto& entry:s.assigned)if(entry.second==id)entry.second=0;
+}
+void deleteDesktopGroup(int id) {
+    auto it=std::find_if(committed.groups.begin(),committed.groups.end(),[&](const auto& g){return g.id==id;});
+    if(it==committed.groups.end())return;
+    auto prompt=L"删除「"+it->name+L"」？里面的图标将保留在桌面。";
+    if(MessageBoxW(mainWindow,prompt.c_str(),L"删除容器",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES)return;
+    Settings next=committed;removeGroup(next,id);
+    if(arrange(std::move(next),true,false)){removeGroup(draft,id);populate(-1,selected());}
+}
+INT_PTR CALLBACK optionsDialog(HWND h,UINT msg,WPARAM wp,LPARAM) {
+    auto sync=[&]{
+        CheckDlgButton(h,CLOSETRAY,integration.background()?BST_CHECKED:BST_UNCHECKED);
+        CheckDlgButton(h,DESKTOPMENU,integration.menu()?BST_CHECKED:BST_UNCHECKED);
+        CheckDlgButton(h,SIGNIN,integration.startup()?BST_CHECKED:BST_UNCHECKED);
+    };
+    try{
+        if(msg==WM_INITDIALOG){sync();return TRUE;}
+        if(msg==WM_COMMAND){
+            int id=LOWORD(wp);
+            if(id==IDOK || id==IDCANCEL){EndDialog(h,id);return TRUE;}
+            bool enabled=IsDlgButtonChecked(h,id)==BST_CHECKED;
+            switch(id){
+            case SIGNIN:integration.startup(enabled);break;
+            case CLOSETRAY:integration.background(enabled);break;
+            case DESKTOPMENU:integration.menu(enabled);break;
+            default:return FALSE;
+            }
+            sync();return TRUE;
+        }
+    }catch(const Error& e){MessageBoxW(h,e.message.c_str(),L"运行设置",MB_OK|MB_ICONERROR);try{sync();}catch(const Error&){}}
+    return FALSE;
+}
+void command(int id,int event) {
+    auto keys=selected(); int group=groupId();
+    switch(id) {
+    case GROUPS: if(event==LBN_DBLCLK) editGroup(false); else buttons();
+        InvalidateRect(control(SIDEPREVIEW),nullptr,FALSE);break;
+    case NEWGROUP: case IDOK: editGroup(true); break;
+    case EDITGROUP: editGroup(false); break;
+    case UNIFYSTYLE:unifiedStyle();break;
+    case RUNOPTIONS:DialogBoxW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(ID_OPTIONS),mainWindow,optionsDialog);break;
+    case DELGROUP:
+        if(group<=0)break;
+        removeGroup(draft,group);
+        changed(-1,keys); break;
+    case AUTOMATIC:
+        draft.automatic=IsDlgButtonChecked(mainWindow,AUTOMATIC)==BST_CHECKED;
+        if(draft.automatic)for(auto rule:defaults().groups)if(groupBy(rule.id)==draft.groups.end()){
+            if(draft.commonStyle)draft.commonStyle->apply(rule);
+            draft.groups.push_back(std::move(rule));
+        }
+        changed(group,keys);break;
+    case ASSIGN: case EXCLUDE: case AUTORESET:
+        for(auto& key:keys) {
+            if(id==AUTORESET) draft.assigned.erase(key);
+            else if(id!=ASSIGN || group>0) draft.assigned[key]=id==ASSIGN?group:0;
+        }
+        changed(group,keys); break;
+    case REFRESH: refresh(); break;
+    case PAUSEFIX: pause(); break;
+    case RESTORE: {
+        auto d=Desktop::read(); store::restore(d); pause(); refresh(); status(L"已还原上次手动应用前的图标位置，固定已暂停。"); break;
+    }
+    case APPLY: arrange(draft,true,true); break;
+    case IDCANCEL: PostMessageW(mainWindow,WM_CLOSE,0,0); break;
+    }
+}
+void header(DRAWITEMSTRUCT& di) {
+    using namespace Gdiplus;
+    float scale=GetDpiForWindow(mainWindow)/96.f;
+    Graphics g(di.hDC);g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+    g.Clear(Color(255,246,248,252));
+    float h=float(di.rcItem.bottom),top=(h-40*scale)/2;
+    int side=static_cast<int>(std::lround(44*scale));
+    auto dc=g.GetHDC();
+    DrawIconEx(dc,static_cast<int>(18*scale),static_cast<int>(top-2*scale),appIcon(side),side,side,0,nullptr,DI_NORMAL);
+    g.ReleaseHDC(dc);
+    theme::label(g,L"桌面分组",{73*scale,top-3*scale,230*scale,29*scale},22*scale,theme::ink(),true);
+    auto count=std::to_wstring(visibleLayout.frames.size())+L" 个桌面容器  ·  "+std::to_wstring(desktop.icons.size())+L" 个图标";
+    theme::label(g,count.c_str(),{74*scale,top+25*scale,250*scale,18*scale},12*scale,theme::muted());
+}
+void groupRow(DRAWITEMSTRUCT& d) {
+    using namespace Gdiplus;
+    Graphics g(d.hDC);g.SetSmoothingMode(SmoothingModeAntiAlias);g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+    RECT rc=d.rcItem;float s=GetDpiForWindow(mainWindow)/96.f,w=float(rc.right-rc.left),h=float(rc.bottom-rc.top);
+    SolidBrush white(Color::White);g.FillRectangle(&white,float(rc.left),float(rc.top),w,h);
+    auto group=groupBy(static_cast<int>(d.itemData));
+    if(group==draft.groups.end() || d.itemID==UINT(-1)){
+        if(d.itemData==0)theme::label(g,L"还没有桌面容器",{rc.left+12*s,float(rc.top),w-20*s,h},13*s,theme::muted());
+        return;
+    }
+    bool chosen=d.itemState&ODS_SELECTED;
+    if(chosen)theme::tile(g,{rc.left+3.f,rc.top+2.f,w-6,h-4},5*s,Color(255,231,239,255));
+    auto c=group->border;
+    theme::tile(g,{rc.left+10*s,rc.top+(h-13*s)/2,13*s,13*s},4*s,Color(255,GetRValue(c),GetGValue(c),GetBValue(c)));
+    theme::label(g,group->name.c_str(),{rc.left+31*s,float(rc.top),w-75*s,h},13*s,chosen?theme::blue():theme::ink(),chosen);
+    int len=static_cast<int>(SendMessageW(d.hwndItem,LB_GETTEXTLEN,d.itemID,0));
+    if(len>0){
+        wstring row(len+1,L'\0');SendMessageW(d.hwndItem,LB_GETTEXT,d.itemID,reinterpret_cast<LPARAM>(row.data()));
+        auto pos=row.rfind(L'(');if(pos!=wstring::npos){
+            auto count=row.substr(pos+1,row.find(L')',pos)-pos-1);
+            theme::label(g,count.c_str(),{rc.right-38*s,float(rc.top),27*s,h},12*s,theme::muted(),false,StringAlignmentFar);
+        }
+    }
+}
+INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
+    try {
+        if(msg==WM_INITDIALOG) {
+            mainWindow=h; addTray();drops.bind(h,readDrop,queueDrop,queuePreview,queuePosition,editDesktopContainer);
+            SendMessageW(h,DM_SETDEFID,NEWGROUP,0);
+            windowIcons(h);
+            auto list=control(ICONS);
+            ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);
+            SetWindowTheme(list,L"Explorer",nullptr);
+            ListView_SetTextColor(list,RGB(35,48,72));ListView_SetBkColor(list,RGB(255,255,255));
+            RECT r{}; GetClientRect(list,&r);
+            const wchar_t* names[]={L"名称",L"所属分组"};
+            for(int i=0;i<2;++i){LVCOLUMNW col{}; col.mask=LVCF_TEXT|LVCF_WIDTH; col.pszText=const_cast<wchar_t*>(names[i]);
+                col.cx=MulDiv(r.right,i?35:61,100); ListView_InsertColumn(list,i,&col);}
+            SHChangeNotifyEntry entries[3]{}; int n=0;
+            for(auto folder:{CSIDL_DESKTOP,CSIDL_DESKTOPDIRECTORY,CSIDL_COMMON_DESKTOPDIRECTORY}) {
+                PIDLIST_ABSOLUTE pidl{};
+                if(SUCCEEDED(SHGetSpecialFolderLocation(h,folder,&pidl))) entries[n++]={pidl,FALSE};
+            }
+            if(n) shellWatch=SHChangeNotifyRegister(h,SHCNRF_ShellLevel|SHCNRF_InterruptLevel|SHCNRF_NewDelivery,
+                SHCNE_CREATE|SHCNE_DELETE|SHCNE_MKDIR|SHCNE_RMDIR|SHCNE_RENAMEITEM|SHCNE_RENAMEFOLDER|SHCNE_UPDATEDIR,shellEvent,n,entries);
+            for(int i=0;i<n;++i) CoTaskMemFree(const_cast<ITEMIDLIST*>(entries[i].pidl));
+            committed=defaults(); draft=committed;
+            committed=store::load(); draft=committed;
+            status(L"新建桌面容器，然后把图标拖进去。支持多选拖入。");
+            if(committed.active) schedule(300);
+            refresh();
+            return TRUE;
+        }
+        if(msg==launchMessage && launchMessage){
+            if(wp==QUICKCREATE){
+                quickRequests.push_back({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});SetTimer(h,quickTimer,30,nullptr);
+            }else if(!busy)show();
+            return TRUE;
+        }
+        if(msg==WM_TIMER && wp==quickTimer){
+            if(busy || !IsWindowEnabled(h))return TRUE;
+            if(quickRequests.empty()){KillTimer(h,quickTimer);return TRUE;}
+            auto point=quickRequests.front();quickRequests.pop_front();
+            if(quickRequests.empty())KillTimer(h,quickTimer);
+            busy=true;
+            try{editGroup(true,&point);}
+            catch(const Error& e){MessageBoxW(h,e.message.c_str(),L"新建桌面容器",MB_OK|MB_ICONINFORMATION);}
+            busy=false;return TRUE;
+        }
+        if(msg==DropSurface::menuMessage && !busy){
+            if(wp==DropSurface::editAction)editDesktopContainer(static_cast<int>(lp));
+            if(wp==DropSurface::deleteAction){busy=true;try{deleteDesktopGroup(static_cast<int>(lp));}catch(...){busy=false;throw;}busy=false;}
+            return TRUE;
+        }
+        if(msg==WM_CTLCOLORDLG || msg==WM_CTLCOLORSTATIC){
+            if(msg==WM_CTLCOLORSTATIC){SetBkMode(reinterpret_cast<HDC>(wp),TRANSPARENT);SetTextColor(reinterpret_cast<HDC>(wp),RGB(48,63,85));}
+            return reinterpret_cast<INT_PTR>(theme::canvas());
+        }
+        if(msg==WM_MEASUREITEM && wp==GROUPS) {
+            reinterpret_cast<MEASUREITEMSTRUCT*>(lp)->itemHeight=MulDiv(32,GetDpiForWindow(h),96);return TRUE;
+        }
+        if(msg==WM_DRAWITEM){
+            auto& di=*reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+            if(wp==HEADER)header(di);
+            else if(wp==GROUPS)groupRow(di);
+            else if(wp==SIDEPREVIEW){
+                auto g=groupBy(groupId());
+                if(g!=draft.groups.end())drawPreview(di,*g,true);
+                else drawPreview(di,{100,L"新容器",L"",0,0,3},false);
+            }else if(di.CtlType==ODT_BUTTON)theme::button(di,wp==NEWGROUP);
+            else return FALSE;
+            return TRUE;
+        }
+        if(msg==shellEvent) {
+            PIDLIST_ABSOLUTE* changedItems=nullptr; LONG event=0;
+            HANDLE lock=SHChangeNotification_Lock(reinterpret_cast<HANDLE>(wp),static_cast<DWORD>(lp),&changedItems,&event);
+            if(lock) SHChangeNotification_Unlock(lock);
+            schedule(); return TRUE;
+        }
+        if(msg==taskbarMessage) {addTray(); retry=0; schedule(1300); return TRUE;}
+        if(msg==desktopMoved) {schedule(); return TRUE;}
+        if(msg==previewMessage){if(committed.active && !busy)previewDrop(hoverGroup,hoverSlot);return TRUE;}
+        if(msg==acceptMessage || (msg==WM_TIMER && wp==commitTimer)){
+            if(busy){SetTimer(h,commitTimer,40,nullptr);return TRUE;}
+            KillTimer(h,commitTimer);
+            auto request=std::move(pendingDrop);pendingDrop={};
+            acceptDrop(request.group,request.slot,request.keys);return TRUE;
+        }
+        if(msg==DropSurface::armMessage){if(committed.active && !busy)drops.arm();return TRUE;}
+        if(msg==WM_TIMER && wp==DropSurface::releaseTimer){drops.release();return TRUE;}
+        if(msg==WM_TIMER && wp==positionTimer) {
+            if(busy)return TRUE;
+            KillTimer(h,positionTimer);auto position=pendingPosition;pendingPosition={};
+            if(committed.active && position.id>=0)positionContainer(position.id,position.origin,position.cursor,position.finish,position.resizing);
+            return TRUE;
+        }
+        if(msg==WM_DISPLAYCHANGE || msg==WM_SETTINGCHANGE || msg==WM_DPICHANGED) {
+            if(msg==WM_DPICHANGED)windowIcons(h);
+            retry=0; schedule(700);
+            if(committed.active) SetTimer(h,recheck,2400,nullptr);
+            return FALSE;
+        }
+        if(msg==WM_TIMER && (wp==settle || wp==recheck)) {
+            KillTimer(h,wp);
+            if(!committed.active) return TRUE;
+            if(busy || drops.dragging()) {schedule(); return TRUE;}
+            busy=true;
+            try{arrange(committed,false,false);}catch(const Error& e){status(e.message);if(++retry<=3) schedule(1200*retry);}
+            busy=false; return TRUE;
+        }
+        if(msg==WM_COMMAND && LOWORD(wp)!=EXITAPP && !busy) {
+            busy=true; try{command(LOWORD(wp),HIWORD(wp));}catch(...){busy=false;throw;} busy=false; return TRUE;
+        }
+        if(msg==WM_NOTIFY && reinterpret_cast<NMHDR*>(lp)->idFrom==ICONS && reinterpret_cast<NMHDR*>(lp)->code==LVN_ITEMCHANGED){buttons(); return FALSE;}
+        if(msg==WM_SIZE && wp==SIZE_MINIMIZED && trayReady){ShowWindow(h,SW_HIDE);return TRUE;}
+        if(msg==trayEvent) {
+            if(lp==WM_LBUTTONDBLCLK) show();
+            if(lp==WM_RBUTTONUP) {
+                HMENU menu=CreatePopupMenu();AppendMenuW(menu,MF_STRING,3,L"新建桌面容器");AppendMenuW(menu,MF_STRING,1,L"打开桌面分组"); AppendMenuW(menu,MF_STRING,2,L"退出");
+                POINT p{}; GetCursorPos(&p); SetForegroundWindow(h);
+                auto choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,h,nullptr);
+                DestroyMenu(menu); if(choice==1) show(); else if(choice==2) PostMessageW(h,WM_COMMAND,EXITAPP,0);
+                else if(choice==3) PostMessageW(h,WM_COMMAND,NEWGROUP,0);
+            }
+            return TRUE;
+        }
+        if(msg==WM_CLOSE || (msg==WM_COMMAND && LOWORD(wp)==EXITAPP && !busy)) {
+            if(msg==WM_CLOSE && trayReady && integration.background()){ShowWindow(h,SW_HIDE);return TRUE;}
+            if(dirty && MessageBoxW(h,L"放弃尚未应用的分组更改并退出？",L"桌面分组",MB_YESNO|MB_ICONQUESTION)!=IDYES) return TRUE;
+            DestroyWindow(h); return TRUE;
+        }
+        if(msg==WM_DESTROY) {
+            if(shellWatch) SHChangeNotifyDeregister(shellWatch);
+            if(moveHook) UnhookWinEvent(moveHook); if(dragHook) UnhookWinEvent(dragHook);
+            if(captureHook)UnhookWinEvent(captureHook);
+            Shell_NotifyIconW(NIM_DELETE,&tray);drops.clear();frames.clear();desktop=Desktop{};PostQuitMessage(0);return TRUE;
+        }
+    } catch(const Error& e){status(e.message); if(msg==WM_COMMAND) MessageBoxW(h,e.message.c_str(),L"桌面分组",MB_OK|MB_ICONINFORMATION);}
+    return FALSE;
+}
+}
+HWND createControlWindow(HINSTANCE instance) {
+    INITCOMMONCONTROLSEX ic{sizeof(ic),ICC_LISTVIEW_CLASSES|ICC_BAR_CLASSES|ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&ic);
+    WNDCLASSW wc{}; wc.lpfnWndProc=Frames::proc; wc.hInstance=instance; wc.lpszClassName=L"DeskAnchor.Frame";
+    RegisterClassW(&wc);
+    static HBRUSH guideBrush=CreateSolidBrush(RGB(100,192,255));
+    wc.lpszClassName=L"DeskAnchor.Guide";wc.hbrBackground=guideBrush;RegisterClassW(&wc);
+    wc.lpfnWndProc=DropSurface::proc;wc.style=CS_DBLCLKS;wc.lpszClassName=L"DeskAnchor.Drop";wc.hbrBackground=GetSysColorBrush(COLOR_WINDOW);
+    RegisterClassW(&wc);taskbarMessage=RegisterWindowMessageW(L"TaskbarCreated");
+    launchMessage=RegisterWindowMessageW(L"DeskAnchor.Activate.3");
+    return CreateDialogParamW(instance,MAKEINTRESOURCEW(ID_MAIN),nullptr,dialog,0);
+}
+#ifdef DESKANCHOR_TESTING
+void useTestIntegration(HKEY root,const wstring& startup){integration={root,startup};}
+#endif
+int runDeskAnchor(HINSTANCE instance,const wstring& suffix) {
+    int argc=0;auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);
+    bool hidden=false,quick=false,uninstall=false;
+    for(int i=1;argv && i<argc;++i){
+        hidden|=!wcscmp(argv[i],L"--tray");quick|=!wcscmp(argv[i],L"--new-container");
+        uninstall|=!wcscmp(argv[i],L"--remove-integration");
+    }
+    LocalFree(argv);
+    if(uninstall){
+        if(FAILED(OleInitialize(nullptr)))return 1;
+        int result=0;
+        try{
+            if(integration.startup())integration.startup(false);
+            if(integration.menu())integration.menu(false);
+        }catch(const Error&){result=1;}
+        OleUninitialize();return result;
+    }
+    POINT at{};GetCursorPos(&at);
+    wstring property=L"DeskAnchor.Control.3"+suffix;
+    wstring mutexName=L"Local\\DeskAnchor.Control.1"+suffix;
+    HANDLE mutex=CreateMutexW(nullptr,FALSE,mutexName.c_str());
+    if(!mutex)return 1;
+    if(mutex && GetLastError()==ERROR_ALREADY_EXISTS) {
+        CloseHandle(mutex);if(hidden && !quick)return 0;
+        HWND h=nullptr;
+        for(int n=0;n<100 && !h;++n){
+            while((h=FindWindowExW(nullptr,h,L"#32770",L"桌面分组")) && !GetPropW(h,property.c_str())){}
+            if(!h)Sleep(50);
+        }
+        if(!h){
+            if(suffix.empty())MessageBoxW(nullptr,L"请先从托盘退出正在运行的旧版桌面分组，然后重新打开新版。",L"桌面分组",MB_OK);
+            return 1;
+        }
+        DWORD pid{};GetWindowThreadProcessId(h,&pid);AllowSetForegroundWindow(pid);
+        return PostMessageW(h,RegisterWindowMessageW(L"DeskAnchor.Activate.3"),quick?QUICKCREATE:0,MAKELPARAM(at.x,at.y))?0:1;
+    }
+    if(FAILED(OleInitialize(nullptr))) return 1;
+    Gdiplus::GdiplusStartupInput input; ULONG_PTR gdip{};
+    if(Gdiplus::GdiplusStartup(&gdip,&input,nullptr)!=Gdiplus::Ok) return 1;
+    HWND h=createControlWindow(instance);
+    if(h) {
+        SetPropW(h,property.c_str(),reinterpret_cast<HANDLE>(1));
+        ShowWindow(h,((hidden || quick) && trayReady)?SW_HIDE:SW_SHOW);
+        if(quick)PostMessageW(h,launchMessage,QUICKCREATE,MAKELPARAM(at.x,at.y));
+        MSG m;
+        while(GetMessageW(&m,nullptr,0,0)>0) if(!IsDialogMessageW(h,&m)) {TranslateMessage(&m); DispatchMessageW(&m);}
+    }
+    desktop=Desktop{};for(auto& entry:appIcons)DestroyIcon(entry.second);appIcons.clear();
+    Gdiplus::GdiplusShutdown(gdip); OleUninitialize(); if(mutex) CloseHandle(mutex);
+    return h?0:1;
+}
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int) {
+    return runDeskAnchor(instance,L"");
+}
