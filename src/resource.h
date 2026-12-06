@@ -38,3 +38,4 @@
 #define UNIFYSTYLE 217
 #define QUICKCREATE 218
 #define ID_STYLE 104
+#define CHECKUPDATE 219

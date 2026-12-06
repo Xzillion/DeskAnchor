@@ -4,12 +4,18 @@
 #include "drop.hpp"
 #include "app.hpp"
 #include "integration.hpp"
+#include "update.hpp"
 #include <uxtheme.h>
 #include <deque>
+#include <future>
+#include <system_error>
+#include <thread>
 
 namespace {
 constexpr UINT shellEvent=WM_APP+1, trayEvent=WM_APP+2, desktopMoved=WM_APP+3;
 constexpr UINT settle=1, recheck=2;
+constexpr UINT updateTimer=18;
+std::future<updates::Result> updateCheck;
 HWND mainWindow{}, watchedView{};
 HWINEVENTHOOK moveHook{}, dragHook{};
 HWINEVENTHOOK captureHook{};
@@ -443,6 +449,58 @@ INT_PTR CALLBACK optionsDialog(HWND h,UINT msg,WPARAM wp,LPARAM) {
     }catch(const Error& e){MessageBoxW(h,e.message.c_str(),L"运行设置",MB_OK|MB_ICONERROR);try{sync();}catch(const Error&){}}
     return FALSE;
 }
+void startUpdateCheck() {
+    if(updateCheck.valid())return;
+    std::packaged_task<updates::Result()> task([]{return updates::fetch();});
+    auto result=task.get_future();
+    if(!SetTimer(mainWindow,updateTimer,150,nullptr))throw Error{L"无法开始更新检查，请重试。"};
+    try{std::thread(std::move(task)).detach();}
+    catch(const std::system_error&){KillTimer(mainWindow,updateTimer);throw Error{L"无法开始更新检查，请重试。"};}
+    updateCheck=std::move(result);
+    SetWindowTextW(control(CHECKUPDATE),L"正在检查…");
+    EnableWindow(control(CHECKUPDATE),FALSE);
+}
+void presentUpdate(const updates::Result& result) {
+    using updates::State;
+    auto current=updates::label(updates::installed);
+    wstring title,body,action;
+    switch(result.state){
+    case State::available:
+        title=L"发现新版本 "+result.version;action=L"下载安装包";
+        body=L"当前版本为 "+current+L"。浏览器将下载 Windows x64 安装包。下载完成后，从托盘退出 DeskAnchor，再双击 MSI 安装。已有布局会保留。";break;
+    case State::releasePage:
+        title=L"发现新版本 "+result.version;action=L"打开发行页";
+        body=L"当前版本为 "+current+L"。暂时无法确认安装包，可前往该版本的 GitHub 发行页查看下载。";break;
+    case State::current:
+        title=L"已是最新版本";body=L"当前版本为 "+current+L"，与 GitHub 最新正式版一致。";break;
+    case State::ahead:
+        title=L"当前版本较新";body=L"当前版本为 "+current+L"，GitHub 最新正式版为 "+result.version+L"。";break;
+    case State::noRelease:
+        title=L"尚无正式版本";body=L"GitHub Releases 目前没有可用的正式版。";break;
+    case State::error:
+        title=L"未能完成更新检查";action=L"打开发行页";
+        body=L"请检查网络后重试，也可在浏览器中查看 GitHub Releases。当前版本为 "+current+L"。";break;
+    }
+    status(title);
+    if(!IsWindowVisible(mainWindow))return;
+    TASKDIALOG_BUTTON button{100,action.c_str()};
+    TASKDIALOGCONFIG dialog{sizeof(dialog)};
+    dialog.hwndParent=mainWindow;dialog.dwFlags=TDF_POSITION_RELATIVE_TO_WINDOW|TDF_ALLOW_DIALOG_CANCELLATION;
+    dialog.pszWindowTitle=L"DeskAnchor · 检查更新";dialog.pszMainInstruction=title.c_str();dialog.pszContent=body.c_str();
+    dialog.pszMainIcon=result.state==State::error?TD_WARNING_ICON:TD_INFORMATION_ICON;
+    dialog.dwCommonButtons=action.empty()?TDCBF_OK_BUTTON:TDCBF_CANCEL_BUTTON;
+    if(!action.empty()){dialog.pButtons=&button;dialog.cButtons=1;}
+    int choice=0;
+    if(FAILED(TaskDialogIndirect(&dialog,&choice,nullptr,nullptr))){
+        auto prompt=title+L"\n\n"+body;
+        if(!action.empty())prompt+=L"\n\n"+action+L"？";
+        if(MessageBoxW(mainWindow,prompt.c_str(),dialog.pszWindowTitle,action.empty()?MB_OK:MB_YESNO)==IDYES)choice=button.nButtonID;
+    }
+    if(!action.empty() && choice==button.nButtonID &&
+        reinterpret_cast<INT_PTR>(ShellExecuteW(mainWindow,L"open",result.url.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32){
+        MessageBoxW(mainWindow,(L"无法打开默认浏览器。请访问：\n"+result.url).c_str(),L"检查更新",MB_OK|MB_ICONWARNING);
+    }
+}
 void command(int id,int event) {
     auto keys=selected(); int group=groupId();
     switch(id) {
@@ -452,6 +510,7 @@ void command(int id,int event) {
     case EDITGROUP: editGroup(false); break;
     case UNIFYSTYLE:unifiedStyle();break;
     case RUNOPTIONS:DialogBoxW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(ID_OPTIONS),mainWindow,optionsDialog);break;
+    case CHECKUPDATE:startUpdateCheck();break;
     case DELGROUP:
         if(group<=0)break;
         removeGroup(draft,group);
@@ -550,6 +609,15 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             if(wp==QUICKCREATE){
                 quickRequests.push_back({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});SetTimer(h,quickTimer,30,nullptr);
             }else if(!busy)show();
+            return TRUE;
+        }
+        if(msg==WM_TIMER && wp==updateTimer){
+            if(busy || !updateCheck.valid() || updateCheck.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return TRUE;
+            KillTimer(h,updateTimer);
+            SetWindowTextW(control(CHECKUPDATE),L"检查更新");EnableWindow(control(CHECKUPDATE),TRUE);
+            updates::Result result;
+            try{result=updateCheck.get();}catch(const std::exception&){}
+            busy=true;try{presentUpdate(result);}catch(...){busy=false;throw;}busy=false;
             return TRUE;
         }
         if(msg==WM_TIMER && wp==quickTimer){

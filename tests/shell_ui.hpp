@@ -76,6 +76,25 @@ int testHost(const wstring& dir){
     int result=runDeskAnchor(GetModuleHandleW(nullptr),dir);
     RegCloseKey(root);return result;
 }
+void updateButtonUi(const updates::Result& expected){
+    ShellTestHost host;host.launch(L"",true);
+    eventually([&]{host.main=host.window(L"桌面分组");return host.main && IsWindowVisible(host.main);},L"未找到测试主窗口");
+    HWND button=GetDlgItem(host.main,CHECKUPDATE);
+    require(button && IsWindowEnabled(button),L"主窗口缺少检查更新按钮");
+    SendMessageW(button,BM_CLICK,0,0);
+    HWND prompt=nullptr;
+    for(int n=0;n<400 && !prompt;++n){delay(100);prompt=host.window(L"DeskAnchor · 检查更新");}
+    require(prompt!=nullptr,L"没有显示更新检查结果");
+    wchar_t text[160]{};
+    SendDlgItemMessageW(host.main,STATUS,WM_GETTEXT,160,reinterpret_cast<LPARAM>(text));
+    std::wstring want=expected.state==updates::State::ahead?L"当前版本较新":expected.state==updates::State::current?
+        L"已是最新版本":L"发现新版本 "+expected.version;
+    bool matched=text==want;
+    PostMessageW(prompt,WM_CLOSE,0,0);
+    eventually([&]{return !IsWindow(prompt) && IsWindowEnabled(button);},L"无法关闭结果并再次检查");
+    require(matched,L"在线更新界面提示与发行版本不符");
+    passed("real main-window update button, result dialog, dismiss and retry availability");
+}
 void shellUi(){
     ShellTestHost host;
     auto before=Desktop::read();DWORD flags{};check(before.view->GetCurrentFolderFlags(&flags),L"无法读取桌面排列选项");

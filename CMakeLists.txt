@@ -8,7 +8,7 @@ target_compile_features(DeskAnchor PRIVATE cxx_std_17)
 target_compile_definitions(DeskAnchor PRIVATE UNICODE _UNICODE NOMINMAX _WIN32_WINNT=0x0A00)
 target_compile_definitions(DeskAnchor PRIVATE
   DA_MAJOR=${PROJECT_VERSION_MAJOR} DA_MINOR=${PROJECT_VERSION_MINOR} DA_PATCH=${PROJECT_VERSION_PATCH})
-target_link_libraries(DeskAnchor PRIVATE ole32 oleaut32 uuid shell32 shlwapi comctl32 gdiplus gdi32 comdlg32 uxtheme advapi32)
+target_link_libraries(DeskAnchor PRIVATE ole32 oleaut32 uuid shell32 shlwapi comctl32 gdiplus gdi32 comdlg32 uxtheme advapi32 winhttp)
 if(MSVC)
   target_compile_options(DeskAnchor PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
   set_property(TARGET DeskAnchor PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

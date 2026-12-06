@@ -4,6 +4,7 @@
 #include "../src/app.hpp"
 #include "../src/integration.hpp"
 #include "../src/drop.hpp"
+#include "../src/update.hpp"
 #include <cstdio>
 #include <exception>
 #include <oleacc.h>
@@ -12,6 +13,35 @@
 namespace {
 void require(bool condition,const wchar_t* what){if(!condition) throw Error{what};}
 void passed(const char* name){printf("PASS %s\n",name); fflush(stdout);}
+void updateChecks(){
+    using namespace updates;
+    auto simulate=[](Version local,const wstring& location,DWORD latest=302,DWORD asset=302){
+        unsigned calls=0;
+        auto result=updates::check(local,[&](const wstring& path,bool readLocation){
+            ++calls;
+            if(calls==1){
+                require(path==L"/Xzillion/DeskAnchor/releases/latest" && readLocation,L"更新检查路径错误");
+                return Response{latest,location};
+            }
+            require(!readLocation && path==L"/Xzillion/DeskAnchor/releases/download/v1.10.0/DeskAnchor-1.10.0-windows-x64.msi",L"安装包检查路径错误");
+            return Response{asset,{}};
+        });
+        require(calls==(result.state==State::available || result.state==State::releasePage?2u:1u),L"重复请求");
+        return result;
+    };
+    wstring tag=L"/Xzillion/DeskAnchor/releases/tag/v1.10.0";
+    auto newer=simulate({1,9,9},origin+tag);
+    require(newer.state==State::available && newer.url==L"https://github.com/Xzillion/DeskAnchor/releases/download/v1.10.0/DeskAnchor-1.10.0-windows-x64.msi",L"新版本下载链接错误");
+    require(simulate({1,10,0},tag).state==State::current && simulate({2,0,0},tag).state==State::ahead,L"版本比较错误");
+    auto missing=simulate({1,0,0},tag,302,404);
+    require(missing.state==State::releasePage && missing.url==origin+tag,L"缺少安装包时没有回退到发行页");
+    require(simulate({1,0,0},releases).state==State::noRelease,L"无正式版本状态错误");
+    for(auto code:{0u,403u,429u,500u})require(simulate({1,0,0},tag,code).state==State::error,L"网络失败被误报为最新");
+    for(auto bad:{L"v1.2",L"v1.2.3.4",L"v1.01.0",L"v1.2.3-rc.1",L"v1.0.65536",L"v1.2.3/file",L"v1.2.3?x"})
+        require(!parseTag(bad),L"接受了无效正式版本");
+    require(simulate({1,0,0},L"https://other.example"+tag).state==State::error,L"接受了其他站点的地址");
+    passed("updates: numeric versions, official MSI URL, same/older releases, missing asset, malformed tag and network failure");
+}
 void geometry() {
     using namespace layout;
     vector<Screen> screens{{L"panel",{0,0,1920,1040},true}};
@@ -488,7 +518,16 @@ int wmain(int argc,wchar_t** argv) {
     WNDCLASSW wc{};wc.lpfnWndProc=Frames::proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"DeskAnchor.Frame";RegisterClassW(&wc);
     int result=0;
     store::directoryName=L"DeskAnchor-Test-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
-    try {geometry();classification();appearance();applicationIcon();storage();
+    try {geometry();classification();appearance();applicationIcon();storage();updateChecks();
+        if(argc==2 && wcscmp(argv[1],L"--update-live")==0){
+            auto latest=updates::fetch({0,0,0});
+            require(latest.state==updates::State::available,L"WinHTTP 未能找到官方安装包");
+            printf("PASS live WinHTTP stable release and MSI: %ls\n",latest.version.c_str());
+            auto local=updates::fetch();
+            require(local.state==updates::State::ahead || local.state==updates::State::current || local.state==updates::State::available,L"当前版本在线检查失败");
+            printf("PASS installed %ls, latest %ls\n",updates::label(updates::installed).c_str(),local.version.c_str());
+            updateButtonUi(local);
+        }
         if(argc==2 && wcscmp(argv[1],L"--live")==0)live();
         if(argc==2 && wcscmp(argv[1],L"--shell-ui")==0)shellUi();}
     catch(const Error& e){char message[2048]{};WideCharToMultiByte(CP_UTF8,0,e.message.c_str(),-1,message,sizeof(message),nullptr,nullptr);
