@@ -75,6 +75,8 @@ git push origin $tag
 
 GitHub Actions 在拉取请求、`main` 更新和版本标签推送时构建，执行原生测试，并在独立 Windows 环境验证安装及卸载。匹配 `VERSION` 的标签会进一步发布 MSI 和 SHA-256 校验文件。后续修改已发布版本时递增版本号并创建新标签。
 
+如需补跑已有标签，在 **Actions → Build and release → Run workflow** 选择 `main` 并填写完整标签。工作流会检出该标签并验证版本，已公开的发行附件会保留。
+
 在本地打包时可使用 WiX Toolset 3.14.1。先用 `build.ps1` 编译，再运行：
 
 ```powershell
