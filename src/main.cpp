@@ -518,7 +518,7 @@ int menuChoice(int button) {
     }
     RECT rect{};GetWindowRect(control(button),&rect);
     auto item=TrackPopupMenu(menu,TPM_RIGHTALIGN|TPM_TOPALIGN|TPM_RETURNCMD|TPM_RIGHTBUTTON,
-                             rect.right,rect.bottom,0,mainWindow,nullptr);
+                             rect.right,rect.bottom+MulDiv(3,GetDpiForWindow(mainWindow),96),0,mainWindow,nullptr);
     DestroyMenu(menu);return item;
 }
 void command(int id,int event) {
@@ -601,6 +601,14 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
     try {
         if(msg==WM_INITDIALOG) {
             mainWindow=h; addTray();drops.bind(h,readDrop,queueDrop,queuePreview,queuePosition,editDesktopContainer);
+            for(int id:{NEWGROUP,MOREMENU,GROUPMENU,ICONMENU})SetWindowSubclass(control(id),theme::trackHover,1,0);
+            HWND tips=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,
+                CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,h,nullptr,GetModuleHandleW(nullptr),nullptr);
+            if(tips){
+                TOOLINFOW tool{sizeof(tool)};tool.uFlags=TTF_IDISHWND|TTF_SUBCLASS;tool.hwnd=h;
+                tool.uId=reinterpret_cast<UINT_PTR>(control(MOREMENU));tool.lpszText=const_cast<wchar_t*>(L"更多操作");
+                SendMessageW(tips,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&tool));
+            }
             SendMessageW(h,DM_SETDEFID,NEWGROUP,0);
             windowIcons(h);
             auto list=control(ICONS);
@@ -670,8 +678,9 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
                 auto g=groupBy(groupId());
                 if(g!=draft.groups.end())drawPreview(di,*g,true);
                 else drawPreview(di,{100,L"新容器",L"",0,0,3},false);
-            }else if(wp==MOREMENU || wp==GROUPMENU || wp==ICONMENU)theme::menuButton(di);
-            else if(di.CtlType==ODT_BUTTON)theme::button(di,wp==NEWGROUP);
+            }else if(wp==NEWGROUP || wp==MOREMENU)theme::headerButton(di,control(wp==NEWGROUP?MOREMENU:NEWGROUP),wp==MOREMENU);
+            else if(wp==GROUPMENU || wp==ICONMENU)theme::menuButton(di);
+            else if(di.CtlType==ODT_BUTTON)theme::button(di,false);
             else return FALSE;
             return TRUE;
         }

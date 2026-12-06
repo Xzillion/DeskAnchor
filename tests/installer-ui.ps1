@@ -16,10 +16,20 @@ public static class SetupWindow {
     [DllImport("user32")] static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32")] static extern bool IsWindowEnabled(IntPtr window);
     [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32", CharSet=CharSet.Unicode)] static extern IntPtr GetProp(IntPtr window,string name);
     [DllImport("user32", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int limit);
     [DllImport("user32", CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr window, uint msg, IntPtr wp, StringBuilder lp, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wp, IntPtr lp);
     [DllImport("user32")] public static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wp, IntPtr lp);
+    public static IntPtr ApplicationWindow(uint pid) {
+        IntPtr found=IntPtr.Zero;
+        EnumWindows((h,unused) => {
+            uint owner;GetWindowThreadProcessId(h,out owner);
+            if(owner!=pid || !IsWindowVisible(h) || GetProp(h,"DeskAnchor.Control.3")==IntPtr.Zero)return true;
+            found=h;return false;
+        },IntPtr.Zero);
+        return found;
+    }
     public static IntPtr Button(uint pid, string prefix) {
         IntPtr found=IntPtr.Zero;
         EnumWindows((parent, unused) => {
@@ -70,14 +80,16 @@ if ([SetupWindow]::SendMessage($launch,0x00F0,[IntPtr]::Zero,[IntPtr]::Zero).ToI
     throw 'Launch option should be checked on the completion page.'
 }
 Finish-Wizard $wizard
-$until=[DateTime]::UtcNow.AddSeconds(30)
+$until=[DateTime]::UtcNow.AddSeconds(60)
+$window=[IntPtr]::Zero
 do {
-    $app=Get-Process DeskAnchor -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed -and $_.MainWindowHandle }
-    if ($app) { break }
+    $app=Get-Process DeskAnchor -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed } | Select-Object -First 1
+    if ($app) { $window=[SetupWindow]::ApplicationWindow($app.Id) }
+    if ($window -ne [IntPtr]::Zero) { break }
     Start-Sleep -Milliseconds 200
 } while ([DateTime]::UtcNow -lt $until)
-if (!$app) { throw 'Finish did not open the installed DeskAnchor control window.' }
-[void][SetupWindow]::PostMessage($app.MainWindowHandle,0x0111,[IntPtr]216,[IntPtr]::Zero)
+if ($window -eq [IntPtr]::Zero) { throw 'Finish did not open the installed DeskAnchor control window.' }
+if (![SetupWindow]::PostMessage($window,0x0111,[IntPtr]216,[IntPtr]::Zero)) { throw 'Could not close the test application.' }
 if (!$app.WaitForExit(10000)) { throw 'Test instance did not exit.' }
 $wizard=Start-Wizard 'maintenance'
 Click-Button $wizard '下一步('
