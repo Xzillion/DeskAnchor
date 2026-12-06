@@ -156,7 +156,7 @@ void appearance() {
 void applicationIcon(){
     for(int dpi:{96,120,144,192}){
         for(int id:{ID_PLUS_ICON,ID_SYNC_ICON,ID_GEAR_ICON,ID_GITHUB_ICON}){
-            int size=MulDiv(id==ID_GITHUB_ICON?15:id==ID_GEAR_ICON?16:22,dpi,96);
+            int size=MulDiv(id==ID_GITHUB_ICON?15:id==ID_GEAR_ICON?24:22,dpi,96);
             Gdiplus::Bitmap bmp(size,size,PixelFormat32bppARGB);
             {
                 Gdiplus::Graphics graphics(&bmp);graphics.Clear(Gdiplus::Color(0,0,0,0));

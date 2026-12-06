@@ -109,6 +109,9 @@ vector<wstring> selected() {
         if(static_cast<size_t>(row)<desktop.icons.size()) keys.push_back(desktop.icons[row].key);
     return keys;
 }
+void showFixedCounts(){
+    status(L"已固定 "+std::to_wstring(visibleLayout.frames.size())+L" 个容器 · "+std::to_wstring(visibleLayout.moves.size())+L" 个图标");
+}
 void buttons() {
     int count=ListView_GetSelectedCount(control(ICONS));
     auto summary=count?L"已选 "+std::to_wstring(count)+L" 项":wstring();
@@ -162,14 +165,13 @@ void layoutVersionLink(){
     HDC dc=GetDC(label);auto prior=SelectObject(dc,reinterpret_cast<HFONT>(SendMessageW(label,WM_GETFONT,0,0)));
     SIZE size{};GetTextExtentPoint32W(dc,version.c_str(),static_cast<int>(version.size()),&size);
     SelectObject(dc,prior);ReleaseDC(label,dc);
-    RECT row{},list{},statusBox{};GetWindowRect(button,&row);GetWindowRect(control(ICONS),&list);GetWindowRect(control(STATUS),&statusBox);
-    for(auto r:{&row,&list,&statusBox})MapWindowPoints(nullptr,mainWindow,reinterpret_cast<POINT*>(r),2);
+    RECT row{},list{};GetWindowRect(button,&row);GetWindowRect(control(ICONS),&list);
+    for(auto r:{&row,&list})MapWindowPoints(nullptr,mainWindow,reinterpret_cast<POINT*>(r),2);
     int dpi=GetDpiForWindow(mainWindow),w=MulDiv(25,dpi,96),gap=MulDiv(2,dpi,96);
     int left=list.right-size.cx-1,iconLeft=left-gap-w;
     UINT flags=SWP_NOZORDER|SWP_NOACTIVATE;
     SetWindowPos(label,nullptr,left,(row.top+row.bottom-size.cy)/2,size.cx+1,size.cy,flags);
     SetWindowPos(button,nullptr,iconLeft,row.top,w,row.bottom-row.top,flags);
-    SetWindowPos(control(STATUS),nullptr,statusBox.left,statusBox.top,iconLeft-gap-statusBox.left,statusBox.bottom-statusBox.top,flags);
 }
 void layoutGroupPanel() {
     HWND list=control(GROUPS);
@@ -224,7 +226,7 @@ void populate(int focus=-1,const vector<wstring>& select={}) {
     auto selectedRow=SendMessageW(groups,LB_GETCURSEL,0,0);
     if(selectedRow!=LB_ERR)SendMessageW(groups,LB_SETCURSEL,selectedRow,0);
     InvalidateRect(list,nullptr,TRUE); InvalidateRect(groups,nullptr,TRUE);
-    InvalidateRect(control(SIDEPREVIEW),nullptr,FALSE);InvalidateRect(control(HEADER),nullptr,FALSE);
+    InvalidateRect(control(SIDEPREVIEW),nullptr,FALSE);
     CheckDlgButton(mainWindow,AUTOMATIC,draft.automatic?BST_CHECKED:BST_UNCHECKED);
     buttons();
 }
@@ -325,7 +327,7 @@ bool arrange(Settings next,bool manual,bool useDraft) {
         looseCells.push_back({icon.current.x-desktop.imageInset,icon.current.y,desktop.cell.x,desktop.cell.y});
     visibleLayout=std::move(plan);
     if(IsWindowVisible(mainWindow)) populate(groupId(),keys);
-    if(!dirty) status(L"已固定 "+std::to_wstring(visibleLayout.frames.size())+L" 个容器 · "+std::to_wstring(visibleLayout.moves.size())+L" 个图标");
+    if(!dirty)showFixedCounts();
     buttons(); retry=0;
     return true;
 }
@@ -795,9 +797,7 @@ void header(DRAWITEMSTRUCT& di) {
     auto dc=g.GetHDC();
     DrawIconEx(dc,static_cast<int>(18*scale),static_cast<int>(top-2*scale),appIcon(side),side,side,0,nullptr,DI_NORMAL);
     g.ReleaseHDC(dc);
-    theme::label(g,L"桌面分组",{73*scale,top-3*scale,230*scale,29*scale},22*scale,theme::ink(),true);
-    auto count=std::to_wstring(visibleLayout.frames.size())+L" 个桌面容器  ·  "+std::to_wstring(desktop.icons.size())+L" 个图标";
-    theme::label(g,count.c_str(),{74*scale,top+25*scale,250*scale,18*scale},12*scale,theme::muted());
+    theme::label(g,L"桌面分组",{73*scale,0,230*scale,h},22*scale,theme::ink(),true);
 }
 void groupRow(DRAWITEMSTRUCT& d) {
     using namespace Gdiplus;
@@ -869,7 +869,7 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             for(int i=0;i<n;++i) CoTaskMemFree(const_cast<ITEMIDLIST*>(entries[i].pidl));
             committed=defaults(); draft=committed;
             committed=store::load(); draft=committed;
-            status(L"新建桌面容器，然后把图标拖进去。支持多选拖入。");
+            showFixedCounts();
             if(committed.active) schedule(300);
             refresh();
             return TRUE;
@@ -946,7 +946,7 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
                 }
             }else if(wp==REPOSITORY || wp==MOREMENU || wp==REFRESH || wp==NEWGROUP){
                 int icon=wp==REPOSITORY?ID_GITHUB_ICON:wp==MOREMENU?ID_GEAR_ICON:wp==NEWGROUP?ID_PLUS_ICON:ID_SYNC_ICON;
-                theme::iconButton(di,icon,wp==REPOSITORY?15:wp==MOREMENU?16:22);
+                theme::iconButton(di,icon,wp==REPOSITORY?15:wp==MOREMENU?24:22);
             }
             else if(wp==APPLY || wp==LAYOUTMENU)theme::layoutButton(di,control(wp==APPLY?LAYOUTMENU:APPLY),wp==LAYOUTMENU);
             else if(di.CtlType==ODT_BUTTON)theme::button(di,false);

@@ -166,6 +166,11 @@ void panelUi(){
             abs((versionLabel.top+versionLabel.bottom)-(repo.top+repo.bottom))<=1,L"GitHub 版本号或对齐错误");
         HWND list=GetDlgItem(host.main,GROUPS),button=GetDlgItem(host.main,NEWGROUP);
         auto pane=rect(GetDlgItem(host.main,GROUPPANEL)),add=rect(button),rows=rect(list);
+        HWND totals=GetDlgItem(host.main,STATUS);
+        auto footer=rect(totals),applyButton=rect(GetDlgItem(host.main,APPLY));
+        require(footer.left==pane.left && footer.top==applyButton.top && footer.right<applyButton.left,L"底部统计未与列表和操作栏对齐");
+        wchar_t summary[96]{};GetWindowTextW(totals,summary,96);
+        require(wstring(summary)==L"已固定 0 个容器 · 0 个图标",L"空布局应只显示已固定的数量");
         require(rect(GetDlgItem(host.main,AUTOMATIC)).right==pane.right,L"自动分组与容器列表右边缘未对齐");
         auto heading=rect(GetDlgItem(host.main,ICONHEADING));
         HWND refresh=GetDlgItem(host.main,REFRESH);
