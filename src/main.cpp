@@ -86,13 +86,11 @@ vector<wstring> selected() {
     return keys;
 }
 void buttons() {
-    int id=groupId(); bool has=ListView_GetSelectedCount(control(ICONS))>0;
-    EnableWindow(control(EDITGROUP),id>0);
-    EnableWindow(control(DELGROUP),id>0);
-    EnableWindow(control(ASSIGN),has && id>0);
-    EnableWindow(control(EXCLUDE),has);
-    EnableWindow(control(AUTORESET),has && draft.automatic);
-    EnableWindow(control(PAUSEFIX),committed.active);
+    int count=ListView_GetSelectedCount(control(ICONS));
+    EnableWindow(control(GROUPMENU),groupId()>0);
+    EnableWindow(control(ICONMENU),count>0);
+    auto heading=count?L"桌面图标  ·  已选 "+std::to_wstring(count)+L" 项":wstring(L"桌面图标");
+    SetDlgItemTextW(mainWindow,ICONHEADING,heading.c_str());
 }
 void populate(int focus=-1,const vector<wstring>& select={}) {
     auto list=control(ICONS),groups=control(GROUPS);
@@ -457,8 +455,7 @@ void startUpdateCheck() {
     try{std::thread(std::move(task)).detach();}
     catch(const std::system_error&){KillTimer(mainWindow,updateTimer);throw Error{L"无法开始更新检查，请重试。"};}
     updateCheck=std::move(result);
-    SetWindowTextW(control(CHECKUPDATE),L"正在检查…");
-    EnableWindow(control(CHECKUPDATE),FALSE);
+    status(L"正在检查 GitHub 上的最新正式版…");
 }
 void presentUpdate(const updates::Result& result) {
     using updates::State;
@@ -501,7 +498,31 @@ void presentUpdate(const updates::Result& result) {
         MessageBoxW(mainWindow,(L"无法打开默认浏览器。请访问：\n"+result.url).c_str(),L"检查更新",MB_OK|MB_ICONWARNING);
     }
 }
+int menuChoice(int button) {
+    HMENU menu=CreatePopupMenu();
+    if(!menu)throw Error{L"无法打开操作菜单。"};
+    auto add=[&](int id,const wchar_t* text,bool enabled=true){
+        AppendMenuW(menu,MF_STRING|(enabled?MF_ENABLED:MF_GRAYED),id,text);
+    };
+    if(button==GROUPMENU){
+        add(EDITGROUP,L"编辑容器…");add(DELGROUP,L"删除容器");
+    }else if(button==ICONMENU){
+        add(ASSIGN,L"加入所选容器",groupId()>0);add(EXCLUDE,L"移出容器");
+        add(AUTORESET,L"跟随自动分类",draft.automatic);
+    }else{
+        add(UNIFYSTYLE,L"统一样式…");add(RUNOPTIONS,L"运行设置…");
+        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+        add(REFRESH,L"刷新桌面图标");add(PAUSEFIX,L"暂停固定",committed.active);add(RESTORE,L"撤销上次整理");
+        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+        add(CHECKUPDATE,updateCheck.valid()?L"正在检查更新…":L"检查更新…",!updateCheck.valid());
+    }
+    RECT rect{};GetWindowRect(control(button),&rect);
+    auto item=TrackPopupMenu(menu,TPM_RIGHTALIGN|TPM_TOPALIGN|TPM_RETURNCMD|TPM_RIGHTBUTTON,
+                             rect.right,rect.bottom,0,mainWindow,nullptr);
+    DestroyMenu(menu);return item;
+}
 void command(int id,int event) {
+    if(id==MOREMENU || id==GROUPMENU || id==ICONMENU){id=menuChoice(id);if(!id)return;}
     auto keys=selected(); int group=groupId();
     switch(id) {
     case GROUPS: if(event==LBN_DBLCLK) editGroup(false); else buttons();
@@ -614,7 +635,6 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
         if(msg==WM_TIMER && wp==updateTimer){
             if(busy || !updateCheck.valid() || updateCheck.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return TRUE;
             KillTimer(h,updateTimer);
-            SetWindowTextW(control(CHECKUPDATE),L"检查更新");EnableWindow(control(CHECKUPDATE),TRUE);
             updates::Result result;
             try{result=updateCheck.get();}catch(const std::exception&){}
             busy=true;try{presentUpdate(result);}catch(...){busy=false;throw;}busy=false;
@@ -650,7 +670,8 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
                 auto g=groupBy(groupId());
                 if(g!=draft.groups.end())drawPreview(di,*g,true);
                 else drawPreview(di,{100,L"新容器",L"",0,0,3},false);
-            }else if(di.CtlType==ODT_BUTTON)theme::button(di,wp==NEWGROUP);
+            }else if(wp==MOREMENU || wp==GROUPMENU || wp==ICONMENU)theme::menuButton(di);
+            else if(di.CtlType==ODT_BUTTON)theme::button(di,wp==NEWGROUP);
             else return FALSE;
             return TRUE;
         }

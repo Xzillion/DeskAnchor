@@ -42,6 +42,31 @@ struct ShellTestHost {
         eventually([&]{result=window(title);return result && IsWindowVisible(result);},L"未显示预期对话框");
         return result;
     }
+    void selectMenu(int controlId,const wchar_t* itemName){
+        HWND sender=GetDlgItem(main,controlId);
+        require(sender && IsWindowEnabled(sender),L"缺少可用的菜单入口");
+        PostMessageW(sender,BM_CLICK,0,0);
+        ComPtr<IAccessible> accessible;
+        HWND popup{};
+        long count=0;
+        eventually([&]{
+            popup=windowForThread(GetWindowThreadProcessId(main,nullptr),L"#32768");
+            return popup && IsWindowVisible(popup) &&
+                SUCCEEDED(AccessibleObjectFromWindow(popup,OBJID_CLIENT,IID_IAccessible,reinterpret_cast<void**>(accessible.ReleaseAndGetAddressOf()))) &&
+                accessible && SUCCEEDED(accessible->get_accChildCount(&count)) && count>0;
+        },L"操作菜单未显示");
+        for(long i=1;i<=count;++i){
+            VARIANT item{};item.vt=VT_I4;item.lVal=i;
+            BSTR name{};accessible->get_accName(item,&name);
+            bool match=name && wstring(name)==itemName;SysFreeString(name);
+            if(match){
+                check(accessible->accDoDefaultAction(item),L"执行操作菜单失败");
+                eventually([&]{return !IsWindowVisible(popup);},L"选择命令后菜单没有关闭");
+                return;
+            }
+        }
+        throw Error{L"找不到菜单项："+wstring(itemName)};
+    }
     void closeDialog(HWND h,int result){
         PostMessageW(h,WM_COMMAND,result,0);eventually([&]{return !IsWindow(h) && IsWindowEnabled(main);},L"对话框没有关闭");
     }
@@ -77,11 +102,22 @@ int testHost(const wstring& dir){
     RegCloseKey(root);return result;
 }
 void updateButtonUi(const updates::Result& expected){
+    auto settings=defaults();settings.groups.push_back({100,L"测试容器",L"",0,0,2});store::save(settings);
     ShellTestHost host;host.launch(L"",true);
     eventually([&]{host.main=host.window(L"桌面分组");return host.main && IsWindowVisible(host.main);},L"未找到测试主窗口");
-    HWND button=GetDlgItem(host.main,CHECKUPDATE);
-    require(button && IsWindowEnabled(button),L"主窗口缺少检查更新按钮");
-    SendMessageW(button,BM_CLICK,0,0);
+    require(!IsWindowEnabled(GetDlgItem(host.main,ICONMENU)),L"未选图标时图标菜单应禁用");
+    host.selectMenu(GROUPMENU,L"编辑容器…");
+    HWND editor=nullptr;eventually([&]{return (editor=host.window(L"容器设置"))!=nullptr;},L"容器菜单未打开编辑器");
+    host.closeDialog(editor,IDCANCEL);
+    auto list=GetDlgItem(host.main,ICONS);
+    bool hasIcons=SendMessageW(list,LVM_GETITEMCOUNT,0,0)>0;
+    if(hasIcons){
+        SendMessageW(list,WM_KEYDOWN,VK_HOME,0);
+        eventually([&]{return IsWindowEnabled(GetDlgItem(host.main,ICONMENU));},L"已选图标时菜单未启用");
+        host.selectMenu(ICONMENU,L"加入所选容器");
+    }
+    HWND button=GetDlgItem(host.main,MOREMENU);
+    host.selectMenu(MOREMENU,L"检查更新…");
     HWND prompt=nullptr;
     for(int n=0;n<400 && !prompt;++n){delay(100);prompt=host.window(L"DeskAnchor · 检查更新");}
     require(prompt!=nullptr,L"没有显示更新检查结果");
@@ -93,7 +129,15 @@ void updateButtonUi(const updates::Result& expected){
     PostMessageW(prompt,WM_CLOSE,0,0);
     eventually([&]{return !IsWindow(prompt) && IsWindowEnabled(button);},L"无法关闭结果并再次检查");
     require(matched,L"在线更新界面提示与发行版本不符");
-    passed("real main-window update button, result dialog, dismiss and retry availability");
+    // Applying changes here would move real Explorer icons. Cancel the test draft when exiting.
+    PostMessageW(host.main,WM_COMMAND,EXITAPP,0);
+    if(hasIcons){
+        HWND confirm=nullptr;
+        eventually([&]{confirm=GetLastActivePopup(host.main);return confirm && confirm!=host.main && GetDlgItem(confirm,IDYES);},L"未显示退出确认");
+        PostMessageW(confirm,WM_COMMAND,IDYES,0);
+    }
+    require(WaitForSingleObject(host.server,5000)==WAIT_OBJECT_0,L"退出测试窗口失败");
+    passed("container and icon menus, selection state, More > Check for updates and result dialog");
 }
 void shellUi(){
     ShellTestHost host;
