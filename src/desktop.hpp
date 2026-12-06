@@ -229,7 +229,7 @@ struct Desktop {
         order.insert(order.begin()+std::min<size_t>(slot,order.size()),keys.begin(),keys.end());
         return order;
     }
-    void move(const vector<layout::Move>& moves) {
+    bool move(const vector<layout::Move>& moves) {
         vector<PCUITEMID_CHILD> ids;
         vector<POINT> points;
         for(auto m:moves) {
@@ -237,6 +237,8 @@ struct Desktop {
             if(i.current.x==m.to.x && i.current.y==m.to.y) continue;
             ids.push_back(i.pidl.get()); points.push_back({m.to.x,m.to.y});
         }
-        if(!ids.empty()) check(view->SelectAndPositionItems(static_cast<UINT>(ids.size()),ids.data(),points.data(),SVSI_POSITIONITEM),L"摆放图标失败");
+        if(ids.empty())return false;
+        check(view->SelectAndPositionItems(static_cast<UINT>(ids.size()),ids.data(),points.data(),SVSI_POSITIONITEM),L"摆放图标失败");
+        return true;
     }
 };

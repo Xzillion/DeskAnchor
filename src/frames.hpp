@@ -138,7 +138,12 @@ public:
                 layer.signature.clear();
                 if(!layer.hwnd) throw Error{L"创建分组背景窗口失败"};
             }
-            if(layer.signature!=signature) {
+            RECT actual{};
+            // Explorer can move the parent during a mode switch even when the
+            // cached screen coordinates still match the desired frame.
+            GetWindowRect(layer.hwnd,&actual);
+            if(layer.signature!=signature || actual.left!=pt.x || actual.top!=pt.y ||
+               actual.right-actual.left!=r.w || actual.bottom-actual.top!=r.h) {
                 layout::Rect slot{MulDiv(8,dpi,96)+(std::max(0,hot)%frame.columns)*d.cell.x,
                     MulDiv(28,dpi,96)+(std::max(0,hot)/frame.columns)*d.cell.y,d.cell.x,d.cell.y};
                 paint(layer.hwnd,pt,r,g,dpi,frame.members==0,hot>=0?&slot:nullptr);

@@ -48,7 +48,8 @@ ULONG shellWatch{};
 NOTIFYICONDATAW tray{};
 std::map<int,HICON> appIcons;
 bool trayReady{},busy{},dirty{};
-int retry{};
+int retry{}, displayChecks{};
+bool warnedAboutSpace{};
 Desktop desktop;
 Settings committed,draft;
 Frames frames;
@@ -68,7 +69,7 @@ struct ContainerPosition {int id=-1;POINT origin{},cursor{};bool finish=false,re
 ContainerPosition pendingPosition;
 constexpr UINT positionTimer=15;
 constexpr UINT commitTimer=16;
-bool arrange(Settings next,bool persist,bool useDraft);
+bool arrange(Settings next,bool persist,bool useDraft,bool* positioned=nullptr);
 
 HWND control(int id){return GetDlgItem(mainWindow,id);}
 void status(const wstring& s){SetDlgItemTextW(mainWindow,STATUS,s.c_str());}
@@ -285,11 +286,20 @@ void editGroup(bool create,const POINT* quick=nullptr) {
     } else *groupBy(id)=e.value;
     changed(id,keys);
 }
-bool arrange(Settings next,bool manual,bool useDraft) {
+bool arrange(Settings next,bool manual,bool useDraft,bool* positioned) {
     auto d=Desktop::read(); watch(d.window);
     auto plan=d.plan(next);
     if(!plan.fits) {
-        if(!manual) {frames.clear();drops.clear();visibleLayout={};}
+        if(!manual) {
+            frames.clear();drops.clear();visibleLayout={};
+            const wchar_t* detail=L"当前工作区放不下所有容器。布局已保留，空间足够时会自动恢复。";
+            if(retry>=2 && trayReady && !warnedAboutSpace){
+                auto note=tray;note.uFlags=NIF_INFO;
+                wcscpy_s(note.szInfoTitle,L"桌面空间不足");wcscpy_s(note.szInfo,detail);
+                warnedAboutSpace=Shell_NotifyIconW(NIM_MODIFY,&note)!=FALSE;
+            }
+            throw Error{detail};
+        }
         throw Error{L"当前工作区放不下所有分组。可调整每行数量、分组成员或显示器后再应用。"};
     }
     DWORD flags{}; check(d.view->GetCurrentFolderFlags(&flags),L"读取桌面排列选项失败");
@@ -302,10 +312,11 @@ bool arrange(Settings next,bool manual,bool useDraft) {
     if(disable) check(d.view->SetCurrentFolderFlags(store::gridFlags,0),L"关闭桌面自动排列失败");
     bool attemptedMove=false;
     try {
+        attemptedMove=true;
+        bool moved=d.move(plan.moves);
         frames.update(d,next,plan);
         drops.update(d,plan);
-        attemptedMove=true;
-        d.move(plan.moves);
+        if(positioned)*positioned=moved;
         if(manual) store::save(next);
     } catch(...) {
         if(attemptedMove && manual) {
@@ -326,7 +337,7 @@ bool arrange(Settings next,bool manual,bool useDraft) {
     visibleLayout=std::move(plan);
     if(IsWindowVisible(mainWindow)) populate(groupId(),keys);
     if(!dirty)showFixedCounts();
-    buttons(); retry=0;
+    buttons(); retry=0;warnedAboutSpace=false;
     return true;
 }
 bool readDrop(IDataObject* data,vector<wstring>& keys,std::map<int,int>& members) {
@@ -980,15 +991,19 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
         if(msg==WM_DISPLAYCHANGE || msg==WM_SETTINGCHANGE || msg==WM_DPICHANGED) {
             if(msg==WM_DPICHANGED){windowIcons(h);PostMessageW(h,layoutPanelMessage,0,0);}
             retry=0; schedule(700);
-            if(committed.active) SetTimer(h,recheck,2400,nullptr);
+            if(committed.active){displayChecks=3;SetTimer(h,recheck,2400,nullptr);}
             return FALSE;
         }
         if(msg==WM_TIMER && (wp==settle || wp==recheck)) {
             KillTimer(h,wp);
             if(!committed.active) return TRUE;
-            if(busy || drops.dragging()) {schedule(); return TRUE;}
+            if(busy || drops.dragging()) {SetTimer(h,wp,550,nullptr);return TRUE;}
             busy=true;
-            try{arrange(committed,false,false);}catch(const Error& e){status(e.message);if(++retry<=3) schedule(1200*retry);}
+            try{
+                bool moved=false;
+                arrange(committed,false,false,&moved);
+                if(wp==recheck && moved && --displayChecks>0)SetTimer(h,recheck,700,nullptr);
+            }catch(const Error& e){status(e.message);if(++retry<=3) schedule(1200*retry);}
             busy=false; return TRUE;
         }
         if(msg==layoutPanelMessage){layoutGroupPanel();layoutSectionHeadings();layoutVersionLink();return TRUE;}
@@ -1051,18 +1066,21 @@ void useTestIntegration(HKEY root,const wstring& startup){integration={root,star
 #endif
 int runDeskAnchor(HINSTANCE instance,const wstring& suffix) {
     int argc=0;auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);
-    bool hidden=false,quick=false,uninstall=false;
+    bool hidden=false,quick=false,uninstall=false,migrate=false;
     for(int i=1;argv && i<argc;++i){
         hidden|=!wcscmp(argv[i],L"--tray");quick|=!wcscmp(argv[i],L"--new-container");
         uninstall|=!wcscmp(argv[i],L"--remove-integration");
+        migrate|=!wcscmp(argv[i],L"--migrate-integration");
     }
     LocalFree(argv);
-    if(uninstall){
+    if(uninstall || migrate){
         if(FAILED(OleInitialize(nullptr)))return 1;
         int result=0;
         try{
-            if(integration.startup())integration.startup(false);
-            if(integration.menu())integration.menu(false);
+            if(uninstall){
+                if(integration.startup())integration.startup(false);
+                if(integration.menu())integration.menu(false);
+            }else integration.migrateInstalledEntries();
         }catch(const Error&){result=1;}
         OleUninitialize();return result;
     }

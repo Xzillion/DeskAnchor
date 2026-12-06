@@ -119,6 +119,56 @@ void geometry() {
     require(p.frames.at(0).rect.h==214 && p.moves.at(6).to.y-p.moves[0].to.y==120,L"行数溢出后没有换行");
     passed("two-axis snapping, neighbor gap, tolerance, monitor isolation, reserved grid and overflow");
 }
+void reducedResolution(){
+    using namespace layout;
+    vector<Group> edge{{100,L"A",L"panel",5600,0,1},{101,L"B",L"panel",9000,0,1}};
+    auto line=plan({{L"panel",{0,0,300,75},true}},edge,{}, {90,60},5,10);
+    require(line.fits && line.frames.size()==2 && line.frames[0].rect.x==100 && line.frames[1].rect.x==200,
+            L"缩屏后靠右容器和左侧相邻容器互换了位置");
+
+    vector<Group> groups;
+    vector<Item> items;
+    const int counts[]={2,6,4,7,31,6,1};
+    const int xs[]={1128,83,83,83,8443,83,1128},ys[]={867,800,5224,2705,557,7167,2705};
+    for(int i=0;i<7;++i){
+        groups.push_back({100+i,L"grid",L"panel",xs[i],ys[i],(i==0 || i==6)?2:3});
+        groups.back().rows=i==4?11:(i==0?2:1);
+        for(int k=0;k<counts[i];++k)items.push_back({std::to_wstring(k),100+i,{0,0},k});
+    }
+    items.push_back({L"loose A",0,{12,10}});items.push_back({L"loose B",0,{65,14}});
+    vector<Screen> screens{{L"panel",{0,0,3840,2100},true},{L"side",{-1280,0,1280,984},false}};
+    groups.push_back({200,L"side",L"side",5000,5000,2});
+    auto solve=[&](){return plan(screens,groups,items,{112,147},12,42,20);};
+    auto high=solve();
+    auto same=[](Rect a,Rect b){return a.x==b.x && a.y==b.y && a.w==b.w && a.h==b.h;};
+    auto verify=[&](const Result& p){
+        require(p.fits && p.frames.size()==groups.size() && p.moves.size()==57,L"未能为全部容器和图标分配位置");
+        size_t m=0;
+        for(size_t i=0;i<p.frames.size();++i){
+            const auto& f=p.frames[i];Rect r=f.rect,area=screenFor(screens,groups[i].monitor).area;
+            require(f.group==groups[i].id && r.x>=area.x && r.y>=area.y && r.x+r.w<=area.x+area.w &&
+                    r.y+r.h<=area.y+area.h,L"容器次序或屏幕边界错误");
+            for(size_t j=0;j<i;++j)require(!intersects(r,p.frames[j].rect),L"容器重叠");
+            for(auto& item:items)if(!item.group)require(!intersects(r,{item.current.x-20,item.current.y,112,147}),L"覆盖了散放图标");
+            for(int k=0;k<f.members;++k,++m){
+                const auto& move=p.moves.at(m);
+                require(move.index==m && move.to.x==r.x+12+20+(k%f.columns)*112 &&
+                        move.to.y==r.y+42+(k/f.columns)*147,L"图标的顺序或格子和容器不一致");
+            }
+        }
+    };
+    verify(high);
+    screens[0].area={0,0,1600,840};auto low=solve();verify(low);
+    require(same(low.frames.back().rect,high.frames.back().rect),L"主屏缩小影响了副屏布局");
+    for(auto& move:low.moves)items[move.index].current=move.to;
+    auto repeat=solve();verify(repeat);
+    for(size_t i=0;i<low.frames.size();++i)require(same(low.frames[i].rect,repeat.frames[i].rect),L"同一分辨率反复重排漂移");
+    screens[0].area={0,0,1280,660};auto small=solve();
+    require(!small.fits && small.frames.empty() && small.moves.empty(),L"空间不足时部分提交了分组");
+    screens[0].area={0,0,3840,2100};auto restored=solve();verify(restored);
+    for(size_t i=0;i<high.frames.size();++i)require(same(high.frames[i].rect,restored.frames[i].rect),L"切回大屏没有恢复原网格");
+    passed("dense high-to-low-to-high layout, edge ordering, every icon in its cell, loose obstacles, independent monitor and insufficient space");
+}
 void classification() {
     for(auto [name,id]:std::initializer_list<std::pair<const wchar_t*,int>>{
         {L"Excel.exe",1},{L"Code.exe",2},{L"steam.exe",3},{L"Photoshop.exe",4},{L"chrome.exe",5},{L"custom.exe",6},{L"paper.pdf",8}}) {
@@ -638,7 +688,7 @@ int wmain(int argc,wchar_t** argv) {
     WNDCLASSW wc{};wc.lpfnWndProc=Frames::proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"DeskAnchor.Frame";RegisterClassW(&wc);
     int result=0;
     store::directoryName=L"DeskAnchor-Test-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
-    try {geometry();classification();appearance();applicationIcon();storage();updateChecks();changeCounts();
+    try {geometry();reducedResolution();classification();appearance();applicationIcon();storage();updateChecks();changeCounts();installerIntegration();
         if(argc==2 && wcscmp(argv[1],L"--update-live")==0){
             auto latest=updates::fetch({0,0,0});
             require(latest.state==updates::State::available,L"WinHTTP 未能找到官方安装包");

@@ -25,17 +25,23 @@ struct Integration {
     static void registry(LSTATUS result) {
         if(result!=ERROR_SUCCESS)check(HRESULT_FROM_WIN32(result),L"更新当前用户系统设置失败");
     }
-    bool startup() const {
+    wstring startupTarget() const {
         auto path=shortcut();
-        if(GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES)return false;
+        if(GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES){
+            auto error=GetLastError();
+            if(error!=ERROR_FILE_NOT_FOUND && error!=ERROR_PATH_NOT_FOUND)registry(error);
+            return {};
+        }
         ComPtr<IShellLinkW> link;ComPtr<IPersistFile> file;
         check(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link)),L"读取自启快捷方式失败");
         check(link.As(&file),L"打开自启快捷方式失败");
-        if(FAILED(file->Load(path.c_str(),STGM_READ)))return false;
+        if(FAILED(file->Load(path.c_str(),STGM_READ)))return {};
         wchar_t target[32768]{},args[64]{};
-        return SUCCEEDED(link->GetPath(target,32768,nullptr,SLGP_RAWPATH)) &&
-            SUCCEEDED(link->GetArguments(args,64)) && !_wcsicmp(target,executable().c_str()) && !wcscmp(args,L"--tray");
+        if(FAILED(link->GetPath(target,32768,nullptr,SLGP_RAWPATH)) ||
+           FAILED(link->GetArguments(args,64)) || wcscmp(args,L"--tray"))return {};
+        return target;
     }
+    bool startup() const {return !_wcsicmp(startupTarget().c_str(),executable().c_str());}
     void startup(bool enable) const {
         auto path=shortcut();
         if(!enable){if(!DeleteFileW(path.c_str()) && GetLastError()!=ERROR_FILE_NOT_FOUND)throw Error{L"移除自启快捷方式失败"};return;}
@@ -50,11 +56,13 @@ struct Integration {
         }
     }
     wstring command() const{return L"\""+executable()+L"\" --new-container";}
-    bool menu() const {
+    wstring menuCommand() const {
         wchar_t buf[32768]{};DWORD size=sizeof(buf);
-        return RegGetValueW(root,(wstring(verb)+L"\\command").c_str(),nullptr,RRF_RT_REG_SZ,nullptr,buf,&size)==ERROR_SUCCESS &&
-            command()==buf;
+        auto result=RegGetValueW(root,(wstring(verb)+L"\\command").c_str(),nullptr,RRF_RT_REG_SZ,nullptr,buf,&size);
+        if(result==ERROR_FILE_NOT_FOUND || result==ERROR_PATH_NOT_FOUND || result==ERROR_UNSUPPORTED_TYPE)return {};
+        registry(result);return buf;
     }
+    bool menu() const {return command()==menuCommand();}
     void menu(bool enable) const {
         if(enable){
             auto write=[&](const wstring& key,const wchar_t* name,const wstring& value){
@@ -68,6 +76,22 @@ struct Integration {
             if(code!=ERROR_FILE_NOT_FOUND && code!=ERROR_PATH_NOT_FOUND)registry(code);
         }
         if(root==HKEY_CURRENT_USER)SHChangeNotify(SHCNE_ASSOCCHANGED,SHCNF_IDLIST,nullptr,nullptr);
+    }
+    void migrateInstalledEntries() const {
+        // Use the stored path even when the old executable has already been removed.
+        auto target=startupTarget();
+        if(!_wcsicmp(PathFindFileNameW(target.c_str()),L"DeskAnchor.exe") &&
+           _wcsicmp(target.c_str(),executable().c_str()))startup(true);
+
+        auto value=menuCommand();
+        if(value.empty())return;
+        int count=0;
+        auto args=CommandLineToArgvW(value.c_str(),&count);
+        if(!args)throw Error{L"读取桌面菜单命令失败"};
+        bool owned=count==2 && !_wcsicmp(PathFindFileNameW(args[0]),L"DeskAnchor.exe") &&
+                   !wcscmp(args[1],L"--new-container");
+        LocalFree(args);
+        if(owned)menu(true); // Refresh both the command and its icon.
     }
     bool background() const {
         DWORD value=1,n=sizeof(value);

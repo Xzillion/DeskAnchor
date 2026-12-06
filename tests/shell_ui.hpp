@@ -104,6 +104,44 @@ int testHost(const wstring& dir){
     int result=runDeskAnchor(GetModuleHandleW(nullptr),dir);
     RegCloseKey(root);return result;
 }
+void installerIntegration(){
+    ShellTestHost host;
+    Integration sandbox{host.root,store::path(L"")};
+    const auto old=store::path(L"old build\\DeskAnchor.exe"); // Deliberately missing.
+    const auto commandKey=wstring(Integration::verb)+L"\\command";
+    auto setValue=[&](const wstring& key,const wchar_t* name,const wstring& value){
+        Integration::registry(RegSetKeyValueW(host.root,key.c_str(),name,REG_SZ,value.c_str(),
+            static_cast<DWORD>((value.size()+1)*sizeof(wchar_t))));
+    };
+    auto seedLink=[&](const wstring& target){
+        ComPtr<IShellLinkW> link;ComPtr<IPersistFile> file;
+        check(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link)),L"创建测试自启入口失败");
+        check(link->SetPath(target.c_str()),L"设置旧路径失败");check(link->SetArguments(L"--tray"),L"设置参数失败");
+        check(link.As(&file),L"读取快捷方式失败");check(file->Save(sandbox.shortcut().c_str(),TRUE),L"保存测试入口失败");
+    };
+    for(bool startup:{false,true})for(bool menu:{false,true}){
+        if(startup)seedLink(old);
+        if(menu){
+            setValue(commandKey,nullptr,L"\""+old+L"\" --new-container");
+            setValue(Integration::verb,L"Icon",L"\""+old+L"\",0");
+        }
+        host.launch(L"--migrate-integration");
+        require(startup?sandbox.startup():GetFileAttributesW(sandbox.shortcut().c_str())==INVALID_FILE_ATTRIBUTES,
+                L"安装迁移未保留自启开关或参数");
+        require(menu?sandbox.menu():sandbox.menuCommand().empty(),L"安装迁移未保留右键开关或命令");
+        if(menu){
+            wchar_t icon[32768]{};DWORD size=sizeof(icon);
+            Integration::registry(RegGetValueW(host.root,Integration::verb,L"Icon",RRF_RT_REG_SZ,nullptr,icon,&size));
+            require(L"\""+Integration::executable()+L"\",0"==icon,L"桌面菜单图标仍指向旧路径");
+        }
+        sandbox.startup(false);sandbox.menu(false);
+    }
+    auto other=store::path(L"Other.exe");seedLink(other);
+    setValue(commandKey,nullptr,L"\""+other+L"\" --new-container");
+    host.launch(L"--migrate-integration");
+    require(sandbox.startupTarget()==other && sandbox.menuCommand()==L"\""+other+L"\" --new-container",L"错误接管了其他程序的入口");
+    passed("installer migration: four independent opt-in states, missing legacy executable, quoted paths, menu icon and foreign targets");
+}
 void updateButtonUi(const updates::Result& expected){
     auto settings=defaults();settings.groups.push_back({100,L"测试容器",L"",0,0,2});store::save(settings);
     ShellTestHost host;host.launch(L"",true);

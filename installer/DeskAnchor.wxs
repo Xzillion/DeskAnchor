@@ -66,8 +66,12 @@
     </UI>
     <CustomAction Id="RemoveUserIntegration" FileKey="DeskAnchorExe" ExeCommand="--remove-integration"
                   Execute="deferred" Impersonate="yes" Return="check"/>
+    <CustomAction Id="MigrateUserIntegration" FileKey="DeskAnchorExe" ExeCommand="--migrate-integration"
+                  Execute="immediate" Return="check"/>
     <InstallExecuteSequence>
       <Custom Action="RemoveUserIntegration" Before="RemoveFiles">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND ?Application=3 AND $Application=2</Custom>
+      <!-- Repoint user entries only after the new executable has been committed. -->
+      <Custom Action="MigrateUserIntegration" After="InstallFinalize">NOT REMOVE~="ALL" AND $Application=3</Custom>
     </InstallExecuteSequence>
   </Product>
 </Wix>
