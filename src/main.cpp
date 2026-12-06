@@ -42,7 +42,6 @@ std::future<updates::Result> updateCheck;
 HWND mainWindow{}, watchedView{};
 HFONT sectionFont{};
 HWINEVENTHOOK moveHook{}, dragHook{};
-HWINEVENTHOOK captureHook{};
 DWORD watchedProcess{};
 UINT taskbarMessage{};
 ULONG shellWatch{};
@@ -75,7 +74,8 @@ HWND control(int id){return GetDlgItem(mainWindow,id);}
 void status(const wstring& s){SetDlgItemTextW(mainWindow,STATUS,s.c_str());}
 void schedule(int ms=550){if(committed.active) SetTimer(mainWindow,settle,ms,nullptr);}
 void CALLBACK winEvent(HWINEVENTHOOK,DWORD event,HWND h,LONG object,LONG,DWORD,DWORD) {
-    if(committed.active && (event==EVENT_SYSTEM_CAPTURESTART || event==EVENT_SYSTEM_DRAGDROPSTART) &&
+    // Explorer also captures the mouse on an ordinary icon click.
+    if(committed.active && event==EVENT_SYSTEM_DRAGDROPSTART &&
        (h==watchedView || (h && GetAncestor(h,GA_ROOT)==GetAncestor(watchedView,GA_ROOT))) &&
        (GetAsyncKeyState(VK_LBUTTON)&0x8000)) {
         PostMessageW(mainWindow,DropSurface::armMessage,0,0);return;
@@ -90,11 +90,9 @@ void watch(HWND view) {
     if(pid==watchedProcess) return;
     if(moveHook) UnhookWinEvent(moveHook);
     if(dragHook) UnhookWinEvent(dragHook);
-    if(captureHook)UnhookWinEvent(captureHook);
     watchedProcess=pid;
     moveHook=SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE,nullptr,winEvent,pid,0,WINEVENT_OUTOFCONTEXT);
     dragHook=SetWinEventHook(EVENT_SYSTEM_DRAGDROPSTART,EVENT_SYSTEM_DRAGDROPEND,nullptr,winEvent,pid,0,WINEVENT_OUTOFCONTEXT);
-    captureHook=SetWinEventHook(EVENT_SYSTEM_CAPTURESTART,EVENT_SYSTEM_CAPTURESTART,nullptr,winEvent,pid,0,WINEVENT_OUTOFCONTEXT);
 }
 int groupId() {
     int row=static_cast<int>(SendMessageW(control(GROUPS),LB_GETCURSEL,0,0));
@@ -968,7 +966,10 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             auto request=std::move(pendingDrop);pendingDrop={};
             acceptDrop(request.group,request.slot,request.keys);return TRUE;
         }
-        if(msg==DropSurface::armMessage){if(committed.active && !busy)drops.arm();return TRUE;}
+        if(msg==DropSurface::armMessage){
+            if(committed.active && !busy && (GetAsyncKeyState(VK_LBUTTON)&0x8000))drops.arm();
+            return TRUE;
+        }
         if(msg==WM_TIMER && wp==DropSurface::releaseTimer){drops.release();return TRUE;}
         if(msg==WM_TIMER && wp==positionTimer) {
             if(busy)return TRUE;
@@ -1027,7 +1028,6 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             if(sectionFont){DeleteObject(sectionFont);sectionFont=nullptr;}
             if(shellWatch) SHChangeNotifyDeregister(shellWatch);
             if(moveHook) UnhookWinEvent(moveHook); if(dragHook) UnhookWinEvent(dragHook);
-            if(captureHook)UnhookWinEvent(captureHook);
             Shell_NotifyIconW(NIM_DELETE,&tray);drops.clear();frames.clear();desktop=Desktop{};PostQuitMessage(0);return TRUE;
         }
     } catch(const Error& e){status(e.message); if(msg==WM_COMMAND) MessageBoxW(h,e.message.c_str(),L"桌面分组",MB_OK|MB_ICONINFORMATION);}

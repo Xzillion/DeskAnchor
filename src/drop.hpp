@@ -89,6 +89,15 @@ class DropSurface final : public IDropTarget {
     void close(Zone& z) {
         if(IsWindow(z.window)){RevokeDragDrop(z.window);DestroyWindow(z.window);}
     }
+    void finishDrag() {
+        keys.clear();
+        if(expanded){
+            KillTimer(owner,releaseTimer);
+            expanded=false;
+            for(auto& z:zones)shape(z);
+        }
+        mark(-1,-1);
+    }
 public:
     static constexpr UINT armMessage=WM_APP+10;
     static constexpr UINT menuMessage=WM_APP+18;
@@ -164,11 +173,8 @@ public:
         if(!keys.empty()){
             if(!releasedSince)releasedSince=GetTickCount64();
             if(GetTickCount64()-releasedSince<3000)return;
-            keys.clear();
         }
-        KillTimer(owner,releaseTimer);
-        expanded=false;for(auto& z:zones) shape(z);
-        mark(-1,-1);
+        finishDrag();
     }
     void update(const Desktop& d,const layout::Result& plan) {
         if(view!=d.window) clear();
@@ -219,16 +225,19 @@ public:
         try{over(p,effect);return S_OK;}catch(...){*effect=DROPEFFECT_NONE;return E_FAIL;}
     }
     HRESULT STDMETHODCALLTYPE DragLeave() override {
-        keys.clear();mark(-1,-1);return S_OK;
+        keys.clear();
+        if(GetAsyncKeyState(VK_LBUTTON)&0x8000)mark(-1,-1);
+        else finishDrag();
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Drop(IDataObject* data,DWORD,POINTL p,DWORD* effect) override {
         try {
             if(keys.empty()){draggedMembers.clear();if(!resolve(data,keys,draggedMembers))keys.clear();}
             over(p,effect);
             int id=hotGroup,slot=hotSlot;auto incoming=std::move(keys);keys.clear();
-            mark(-1,-1);
+            finishDrag();
             if(*effect && !accept(id,slot,incoming))*effect=DROPEFFECT_NONE;
             return S_OK;
-        } catch(...) {keys.clear();*effect=DROPEFFECT_NONE;return E_FAIL;}
+        } catch(...) {finishDrag();*effect=DROPEFFECT_NONE;return E_FAIL;}
     }
 };

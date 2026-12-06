@@ -436,6 +436,7 @@ void dragIcon(Desktop& d,Icon& icon,layout::Point destination,const vector<wstri
     SetCursorPos(src.x,src.y);delay(100);
     INPUT input{};input.type=INPUT_MOUSE;input.mi.dwFlags=MOUSEEVENTF_LEFTDOWN;
     require(SendInput(1,&input,sizeof(input))==1,L"测试拖动未开始");reset.down=true;delay(100);
+    require(WindowFromPoint(src)==d.window,L"尚未移动鼠标，容器就拦截了图标点击");
     SetCursorPos(src.x+9,src.y+6);delay(160);
     for(int i=1;i<=14;++i){SetCursorPos(src.x+(dest.x-src.x)*i/14,src.y+(dest.y-src.y)*i/14);delay(55);}
     bool entered=false;
