@@ -73,21 +73,6 @@ inline void headerButton(DRAWITEMSTRUCT& d,HWND adjacent,bool more) {
         RECT box=d.rcItem;InflateRect(&box,-4,-4);DrawFocusRect(d.hDC,&box);
     }
 }
-inline void menuButton(DRAWITEMSTRUCT& d) {
-    Graphics g(d.hDC);g.SetSmoothingMode(SmoothingModeAntiAlias);
-    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-    g.Clear(Color(255,246,248,252));
-    REAL s=GetDpiForWindow(d.hwndItem)/96.f,w=REAL(d.rcItem.right),h=REAL(d.rcItem.bottom);
-    bool off=(d.itemState&ODS_DISABLED)!=0;
-    if(!off && (GetPropW(d.hwndItem,hoverProperty) || d.itemState&ODS_SELECTED))
-        tile(g,{1,1,w-2,h-2},5*s,Color(255,232,238,247));
-    auto color=off?Color(255,143,151,165):muted();
-    wchar_t text[48]{};GetWindowTextW(d.hwndItem,text,48);
-    label(g,text,{0,0,w-18*s,h},13*s,color,false,StringAlignmentFar);
-    Pen pen(color,1.5f*s);
-    g.DrawLine(&pen,w-13*s,h/2-s,w-10*s,h/2+2*s);g.DrawLine(&pen,w-10*s,h/2+2*s,w-7*s,h/2-s);
-    if(d.itemState&ODS_FOCUS){RECT box=d.rcItem;InflateRect(&box,-2,-2);DrawFocusRect(d.hDC,&box);}
-}
 inline void button(DRAWITEMSTRUCT& d,bool primary=false,COLORREF* swatch=nullptr) {
     Graphics g(d.hDC);g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.Clear(Color(255,246,248,252));

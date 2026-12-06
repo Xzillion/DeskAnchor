@@ -256,6 +256,7 @@ struct ControlTest {
 void rowMenuUi(){
     auto settings=defaults();
     settings.groups.push_back({100,L"右键测试",L"",0,0,2});
+    settings.groups.push_back({101,L"第二个容器",L"",0,0,2});
     store::save(settings);
     ControlTest ui;
     HWND list=GetDlgItem(ui.h,ICONS);
@@ -264,18 +265,36 @@ void rowMenuUi(){
     SetWindowPos(ui.h,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
     POINT original{};GetCursorPos(&original);
     struct RestoreCursor{POINT p;~RestoreCursor(){SetCursorPos(p.x,p.y);}} restore{original};
-    auto rightClick=[&](POINT at){
-        ClientToScreen(list,&at);SetCursorPos(at.x,at.y);
-        require(WindowFromPoint(at)==list,L"列表被其他窗口遮挡");
+    auto rightClick=[&](HWND target,POINT at){
+        ClientToScreen(target,&at);SetCursorPos(at.x,at.y);
+        require(WindowFromPoint(at)==target,L"列表被其他窗口遮挡");
         INPUT input[2]{};input[0].type=input[1].type=INPUT_MOUSE;
         input[0].mi.dwFlags=MOUSEEVENTF_RIGHTDOWN;input[1].mi.dwFlags=MOUSEEVENTF_RIGHTUP;
         require(SendInput(2,input,sizeof(INPUT))==2,L"右键输入失败");
     };
     auto rowClick=[&](int row,int col,const wchar_t* cmd){
         RECT r{};require(ListView_GetSubItemRect(list,row,col,LVIR_LABEL,&r),L"获取应用行位置失败");
-        rightClick({r.left+8,(r.top+r.bottom)/2});
+        rightClick(list,{r.left+8,(r.top+r.bottom)/2});
         ShellTestHost::chooseOpenMenu(ui.h,cmd);
     };
+    HWND groups=GetDlgItem(ui.h,GROUPS);
+    RECT second{},area{};
+    require(SendMessageW(groups,LB_GETITEMRECT,1,reinterpret_cast<LPARAM>(&second))!=LB_ERR,L"找不到第二个容器");
+    rightClick(groups,{second.right-8,(second.top+second.bottom)/2});
+    ShellTestHost::chooseOpenMenu(ui.h,L"编辑容器…");
+    eventually([&]{
+        wchar_t name[80]{};
+        SendMessageW(groups,LB_GETTEXT,1,reinterpret_cast<LPARAM>(name));
+        return wstring(name).find(L"自测 · 设计")==0 && IsWindowEnabled(ui.h);
+    },L"右键编辑没有修改指定的容器");
+    SendMessageW(ui.h,WM_NEXTDLGCTL,reinterpret_cast<WPARAM>(groups),TRUE);
+    PostMessageW(groups,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(groups),-1);
+    ShellTestHost::chooseOpenMenu(ui.h,L"删除容器");
+    eventually([&]{return SendMessageW(groups,LB_GETCOUNT,0,0)==1 && SendMessageW(groups,LB_GETITEMDATA,0,0)==100;},L"删除容器时改错了目标行");
+    GetClientRect(groups,&area);rightClick(groups,{8,area.bottom-4});delay(200);
+    GUITHREADINFO groupInfo{sizeof(groupInfo)};
+    require(GetGUIThreadInfo(GetWindowThreadProcessId(groups,nullptr),&groupInfo) && !(groupInfo.flags&GUI_POPUPMENUMODE),L"容器列表空白处弹出了菜单");
+    passed("container row menu: edit clicked row, delete keyboard target, preserve neighbor, ignore blank space");
     auto group=[&](int row){wchar_t name[80]{};ListView_GetItemText(list,row,1,name,80);return wstring(name);};
     ListView_SetItemState(list,0,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
     ListView_SetItemState(list,1,LVIS_SELECTED,LVIS_SELECTED);
@@ -297,7 +316,7 @@ void rowMenuUi(){
     ShellTestHost::chooseOpenMenu(ui.h,L"跟随自动分类");
     eventually([&]{auto name=group(2);return !name.empty() && name!=L"未分组" && name!=L"右键测试" && group(1)==L"右键测试";},L"跟随自动分类未更新目标行");
     while(ListView_GetItemCount(list)>3)ListView_DeleteItem(list,3);
-    RECT client{};GetClientRect(list,&client);rightClick({10,client.bottom-12});delay(200);
+    RECT client{};GetClientRect(list,&client);rightClick(list,{10,client.bottom-12});delay(200);
     GUITHREADINFO info{sizeof(info)};
     require(GetGUIThreadInfo(GetWindowThreadProcessId(list,nullptr),&info) && !(info.flags&GUI_POPUPMENUMODE),L"列表空白处不应显示行菜单");
     passed("native row context menu: both columns, multi-selection, unselected target, Apps key, Shift+F10, all three actions and blank space");

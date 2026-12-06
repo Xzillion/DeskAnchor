@@ -108,7 +108,9 @@ void updateButtonUi(const updates::Result& expected){
     auto settings=defaults();settings.groups.push_back({100,L"测试容器",L"",0,0,2});store::save(settings);
     ShellTestHost host;host.launch(L"",true);
     eventually([&]{host.main=host.window(L"桌面分组");return host.main && IsWindowVisible(host.main);},L"未找到测试主窗口");
-    host.selectMenu(GROUPMENU,L"编辑容器…");
+    HWND groups=GetDlgItem(host.main,GROUPS);
+    PostMessageW(groups,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(groups),-1);
+    ShellTestHost::chooseOpenMenu(host.main,L"编辑容器…");
     HWND editor=nullptr;eventually([&]{return (editor=host.window(L"容器设置"))!=nullptr;},L"容器菜单未打开编辑器");
     host.closeDialog(editor,IDCANCEL);
     auto list=GetDlgItem(host.main,ICONS);

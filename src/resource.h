@@ -40,5 +40,4 @@
 #define ID_STYLE 104
 #define CHECKUPDATE 219
 #define MOREMENU 220
-#define GROUPMENU 221
 #define ICONHEADING 223
