@@ -1,13 +1,16 @@
 #include "../src/store.hpp"
+#include "../src/layout_changes.hpp"
 #include "../src/frames.hpp"
 #include "../src/editor.hpp"
 #include "../src/app.hpp"
 #include "../src/integration.hpp"
 #include "../src/drop.hpp"
 #include "../src/update.hpp"
+#include "../src/update_download.hpp"
 #include <cstdio>
 #include <exception>
 #include <oleacc.h>
+#include <tlhelp32.h>
 #include <thread>
 
 namespace {
@@ -41,6 +44,32 @@ void updateChecks(){
         require(!parseTag(bad),L"接受了无效正式版本");
     require(simulate({1,0,0},L"https://other.example"+tag).state==State::error,L"接受了其他站点的地址");
     passed("updates: numeric versions, official MSI URL, same/older releases, missing asset, malformed tag and network failure");
+    auto file=store::path(L"update-test.msi");
+    const BYTE data[]={'a','b','c'};
+    for(bool valid:{false,true}){
+        PackageWriter writer(file);writer.open();writer.append(data,3);
+        bool accepted=true;
+        try{writer.finish(file,valid?"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  test.msi\n":"bad","test.msi");}
+        catch(const Error&){accepted=false;}
+        require(accepted==valid && (GetFileAttributesW(file.c_str())!=INVALID_FILE_ATTRIBUTES)==valid,L"安装包校验处理错误");
+    }
+    DeleteFileW(file.c_str());
+    DownloadProgress cancelled;cancelled.cancel=true;
+    bool stopped=false;
+    try{cancelled.checkCancel();}catch(const Error&){stopped=true;}
+    require(stopped,L"取消下载后继续执行");
+    passed("update package: partial file rejected on digest mismatch, verified file committed, cancellation honored");
+}
+void changeCounts(){
+    auto saved=defaults();saved.active=true;saved.assigned[L"A"]=1;
+    auto next=saved;next.automatic=true;next.groups[0].name=L"改名";
+    next.groups[0].columns++;next.groups[0].explicitGrid=true;
+    next.groups.pop_back();next.groups.push_back({101,L"新增",L"",0,0,3});
+    next.assigned.erase(L"A");next.assigned[L"B"]=0;
+    auto diff=layoutChanges(saved,next);
+    require(diff.total()==7 && diff.global==1 && diff.properties==2 && diff.added==1 && diff.removed==1 && diff.members==2,L"布局变更计数错误");
+    require(layoutChanges(saved,saved).total()==0,L"还原后的配置仍被计入变更");
+    passed("apply summary: net field changes, added/deleted groups, icon assignments and zero-change reapply");
 }
 void geometry() {
     using namespace layout;
@@ -125,6 +154,26 @@ void appearance() {
     passed("rendered pixels: exact fill/border colors, 0/50/100% transparency, hidden border and visible title");
 }
 void applicationIcon(){
+    for(int dpi:{96,120,144,192}){
+        for(int id:{ID_PLUS_ICON,ID_SYNC_ICON,ID_GEAR_ICON,ID_GITHUB_ICON}){
+            int size=MulDiv(id==ID_GITHUB_ICON?15:id==ID_GEAR_ICON?16:22,dpi,96);
+            Gdiplus::Bitmap bmp(size,size,PixelFormat32bppARGB);
+            {
+                Gdiplus::Graphics graphics(&bmp);graphics.Clear(Gdiplus::Color(0,0,0,0));
+                graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                theme::toolbarGlyph(graphics,id,0,0,float(size),Gdiplus::Color(255,65,84,106));
+            }
+            int coverage=0,edge=0,peak=0;
+            for(int y=0;y<size;++y)for(int x=0;x<size;++x){
+                Gdiplus::Color pixel;bmp.GetPixel(x,y,&pixel);
+                coverage+=pixel.GetA();peak=std::max(peak,int(pixel.GetA()));
+                edge+=pixel.GetA()>0 && pixel.GetA()<240;
+            }
+            if(peak<110 || edge==0 || coverage<size*size*5 || coverage>size*size*240)
+                throw Error{L"SVG 渲染异常：资源 "+std::to_wstring(id)+L"，DPI "+std::to_wstring(dpi)+L"，覆盖值 "+std::to_wstring(coverage)+L"，最大像素覆盖 "+std::to_wstring(peak)};
+        }
+    }
+    passed("all four SVG toolbar paths rendered at 100%, 125%, 150% and 200% with antialiased contours");
     auto instance=GetModuleHandleW(nullptr);
     auto resource=FindResourceW(instance,MAKEINTRESOURCEW(ID_ICON),RT_GROUP_ICON);
     require(resource!=nullptr,L"缺少应用图标资源");
@@ -291,7 +340,9 @@ void rowMenuUi(){
     PostMessageW(groups,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(groups),-1);
     ShellTestHost::chooseOpenMenu(ui.h,L"删除容器");
     eventually([&]{return SendMessageW(groups,LB_GETCOUNT,0,0)==1 && SendMessageW(groups,LB_GETITEMDATA,0,0)==100;},L"删除容器时改错了目标行");
-    GetClientRect(groups,&area);rightClick(groups,{8,area.bottom-4});delay(200);
+    auto panel=GetDlgItem(ui.h,GROUPPANEL);
+    GetClientRect(panel,&area);POINT blank{8,area.bottom-4};ClientToScreen(panel,&blank);
+    PostMessageW(ui.h,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(panel),MAKELPARAM(blank.x,blank.y));delay(200);
     GUITHREADINFO groupInfo{sizeof(groupInfo)};
     require(GetGUIThreadInfo(GetWindowThreadProcessId(groups,nullptr),&groupInfo) && !(groupInfo.flags&GUI_POPUPMENUMODE),L"容器列表空白处弹出了菜单");
     passed("container row menu: edit clicked row, delete keyboard target, preserve neighbor, ignore blank space");
@@ -586,7 +637,7 @@ int wmain(int argc,wchar_t** argv) {
     WNDCLASSW wc{};wc.lpfnWndProc=Frames::proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"DeskAnchor.Frame";RegisterClassW(&wc);
     int result=0;
     store::directoryName=L"DeskAnchor-Test-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
-    try {geometry();classification();appearance();applicationIcon();storage();updateChecks();
+    try {geometry();classification();appearance();applicationIcon();storage();updateChecks();changeCounts();
         if(argc==2 && wcscmp(argv[1],L"--update-live")==0){
             auto latest=updates::fetch({0,0,0});
             require(latest.state==updates::State::available,L"WinHTTP 未能找到官方安装包");
@@ -597,6 +648,8 @@ int wmain(int argc,wchar_t** argv) {
             updateButtonUi(local);
         }
         if(argc==2 && wcscmp(argv[1],L"--row-menu")==0)rowMenuUi();
+        if(argc==2 && wcscmp(argv[1],L"--panel-ui")==0)panelUi();
+        if(argc==2 && wcscmp(argv[1],L"--update-handoff")==0)updateHandoffUi();
         if(argc==2 && wcscmp(argv[1],L"--live")==0)live();
         if(argc==2 && wcscmp(argv[1],L"--shell-ui")==0)shellUi();}
     catch(const Error& e){char message[2048]{};WideCharToMultiByte(CP_UTF8,0,e.message.c_str(),-1,message,sizeof(message),nullptr,nullptr);

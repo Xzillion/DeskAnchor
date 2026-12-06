@@ -71,7 +71,7 @@ inline Result fetch(Version local=installed) {
     if(!host)return {};
     return check(local,[&](const std::wstring& path,bool readLocation)->Response{
         Handle request(WinHttpOpenRequest(host.get(),L"HEAD",path.c_str(),nullptr,WINHTTP_NO_REFERER,
-            WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE),WinHttpCloseHandle);
+            WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE|WINHTTP_FLAG_REFRESH),WinHttpCloseHandle);
         DWORD disabled=WINHTTP_DISABLE_REDIRECTS;
         if(!request || !WinHttpSetOption(request.get(),WINHTTP_OPTION_DISABLE_FEATURE,&disabled,sizeof(disabled)) ||
            !WinHttpSendRequest(request.get(),WINHTTP_NO_ADDITIONAL_HEADERS,0,nullptr,0,0,0) ||

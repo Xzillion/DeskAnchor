@@ -1,10 +1,12 @@
 #include "store.hpp"
+#include "layout_changes.hpp"
 #include "frames.hpp"
 #include "editor.hpp"
 #include "drop.hpp"
 #include "app.hpp"
 #include "integration.hpp"
 #include "update.hpp"
+#include "update_download.hpp"
 #include <uxtheme.h>
 #include <deque>
 #include <future>
@@ -15,8 +17,30 @@ namespace {
 constexpr UINT shellEvent=WM_APP+1, trayEvent=WM_APP+2, desktopMoved=WM_APP+3;
 constexpr UINT settle=1, recheck=2;
 constexpr UINT updateTimer=18;
+constexpr UINT menuTipTimer=19;
+HWND menuTips{};
+HMENU tipMenu{};
+UINT tipCommand{};
+ULONGLONG tipSince{};
+bool tipVisible{};
+inline constexpr wchar_t pauseHelp[]=L"暂停自动定位，图标保留在当前位置。点击「应用布局设置」可恢复固定。";
+inline constexpr wchar_t undoHelp[]=L"恢复上次整理前的图标位置、自动排列和网格对齐选项，并暂停固定。容器配置会保留。";
+TOOLINFOW layoutMenuTool(HWND owner,UINT id){
+    TOOLINFOW info{sizeof(info)};info.hwnd=owner;info.uId=id;
+    info.uFlags=TTF_TRACK|TTF_ABSOLUTE|TTF_TRANSPARENT;
+    info.lpszText=const_cast<wchar_t*>(id==PAUSEFIX?pauseHelp:undoHelp);return info;
+}
+void hideMenuTip(HWND h){
+    if(tipCommand){
+        auto info=layoutMenuTool(h,tipCommand);
+        SendMessageW(menuTips,TTM_TRACKACTIVATE,FALSE,reinterpret_cast<LPARAM>(&info));
+    }
+    tipCommand=0;tipVisible=false;
+}
+constexpr UINT layoutPanelMessage=WM_APP+40;
 std::future<updates::Result> updateCheck;
 HWND mainWindow{}, watchedView{};
+HFONT sectionFont{};
 HWINEVENTHOOK moveHook{}, dragHook{};
 HWINEVENTHOOK captureHook{};
 DWORD watchedProcess{};
@@ -87,8 +111,77 @@ vector<wstring> selected() {
 }
 void buttons() {
     int count=ListView_GetSelectedCount(control(ICONS));
-    auto heading=count?L"桌面图标  ·  已选 "+std::to_wstring(count)+L" 项":wstring(L"桌面图标");
-    SetDlgItemTextW(mainWindow,ICONHEADING,heading.c_str());
+    auto summary=count?L"已选 "+std::to_wstring(count)+L" 项":wstring();
+    SetDlgItemTextW(mainWindow,ICONSELECTION,summary.c_str());
+}
+int placeHeadingAction(int caption,int button){
+    HWND heading=control(caption);
+    RECT r{};GetWindowRect(heading,&r);MapWindowPoints(nullptr,mainWindow,reinterpret_cast<POINT*>(&r),2);
+    auto dc=GetDC(heading);auto font=SelectObject(dc,reinterpret_cast<HFONT>(SendMessageW(heading,WM_GETFONT,0,0)));
+    wchar_t title[32]{};int length=GetWindowTextW(heading,title,32);
+    SIZE text{};GetTextExtentPoint32W(dc,title,length,&text);
+    SelectObject(dc,font);ReleaseDC(heading,dc);
+    int dpi=GetDpiForWindow(mainWindow),hit=MulDiv(26,dpi,96),gap=MulDiv(2,dpi,96);
+    RECT line{};GetWindowRect(control(AUTOMATIC),&line);
+    MapWindowPoints(nullptr,mainWindow,reinterpret_cast<POINT*>(&line),2);
+    int center=(line.top+line.bottom)/2;
+    UINT flags=SWP_NOACTIVATE|SWP_NOZORDER;
+    SetWindowPos(heading,nullptr,r.left,center-hit/2,text.cx+1,hit,flags);
+    int x=r.left+text.cx+1;
+    SetWindowPos(control(button),nullptr,x,center-hit/2,hit,hit,flags);
+    return x+hit+gap;
+}
+void layoutSectionHeadings(){
+    LOGFONTW font{};
+    GetObjectW(reinterpret_cast<HFONT>(SendMessageW(mainWindow,WM_GETFONT,0,0)),sizeof(font),&font);
+    font.lfHeight=-MulDiv(11,GetDpiForWindow(mainWindow),72);font.lfWeight=FW_SEMIBOLD;
+    if(auto next=CreateFontIndirectW(&font)){
+        for(int id:{GROUPHEADING,ICONHEADING})SendMessageW(control(id),WM_SETFONT,reinterpret_cast<WPARAM>(next),TRUE);
+        if(sectionFont)DeleteObject(sectionFont);
+        sectionFont=next;
+    }
+    placeHeadingAction(GROUPHEADING,NEWGROUP);
+    int x=placeHeadingAction(ICONHEADING,REFRESH);
+    RECT heading{};GetWindowRect(control(ICONHEADING),&heading);
+    MapWindowPoints(nullptr,mainWindow,reinterpret_cast<POINT*>(&heading),2);
+    UINT flags=SWP_NOACTIVATE|SWP_NOZORDER;
+    RECT list{};GetWindowRect(control(ICONS),&list);MapWindowPoints(nullptr,mainWindow,reinterpret_cast<POINT*>(&list),2);
+    SetWindowPos(control(ICONSELECTION),nullptr,x,heading.top,list.right-x,heading.bottom-heading.top,flags);
+    HWND automatic=control(AUTOMATIC);
+    RECT panel{},checkBox{};GetWindowRect(control(GROUPPANEL),&panel);GetWindowRect(automatic,&checkBox);
+    MapWindowPoints(nullptr,mainWindow,reinterpret_cast<POINT*>(&panel),2);
+    MapWindowPoints(nullptr,mainWindow,reinterpret_cast<POINT*>(&checkBox),2);
+    SIZE ideal{};
+    if(SendMessageW(automatic,BCM_GETIDEALSIZE,0,reinterpret_cast<LPARAM>(&ideal)) && ideal.cx>0)
+        SetWindowPos(automatic,nullptr,panel.right-ideal.cx,checkBox.top,ideal.cx,checkBox.bottom-checkBox.top,flags);
+}
+void layoutVersionLink(){
+    auto version=L"v"+updates::label(updates::installed);
+    HWND label=control(APPVERSIONLABEL),button=control(REPOSITORY);
+    SetWindowTextW(label,version.c_str());
+    HDC dc=GetDC(label);auto prior=SelectObject(dc,reinterpret_cast<HFONT>(SendMessageW(label,WM_GETFONT,0,0)));
+    SIZE size{};GetTextExtentPoint32W(dc,version.c_str(),static_cast<int>(version.size()),&size);
+    SelectObject(dc,prior);ReleaseDC(label,dc);
+    RECT row{},list{},statusBox{};GetWindowRect(button,&row);GetWindowRect(control(ICONS),&list);GetWindowRect(control(STATUS),&statusBox);
+    for(auto r:{&row,&list,&statusBox})MapWindowPoints(nullptr,mainWindow,reinterpret_cast<POINT*>(r),2);
+    int dpi=GetDpiForWindow(mainWindow),w=MulDiv(25,dpi,96),gap=MulDiv(2,dpi,96);
+    int left=list.right-size.cx-1,iconLeft=left-gap-w;
+    UINT flags=SWP_NOZORDER|SWP_NOACTIVATE;
+    SetWindowPos(label,nullptr,left,(row.top+row.bottom-size.cy)/2,size.cx+1,size.cy,flags);
+    SetWindowPos(button,nullptr,iconLeft,row.top,w,row.bottom-row.top,flags);
+    SetWindowPos(control(STATUS),nullptr,statusBox.left,statusBox.top,iconLeft-gap-statusBox.left,statusBox.bottom-statusBox.top,flags);
+}
+void layoutGroupPanel() {
+    HWND list=control(GROUPS);
+    RECT area{};GetWindowRect(control(GROUPPANEL),&area);
+    MapWindowPoints(nullptr,mainWindow,reinterpret_cast<POINT*>(&area),2);
+    int dpi=GetDpiForWindow(mainWindow),pad=MulDiv(4,dpi,96);
+    int w=area.right-area.left-2*pad,h=area.bottom-area.top-2*pad;
+    int row=MulDiv(32,dpi,96),count=static_cast<int>(SendMessageW(list,LB_GETCOUNT,0,0));
+    SendMessageW(list,LB_SETITEMHEIGHT,0,row);
+    UINT flags=SWP_NOZORDER|SWP_NOACTIVATE;
+    SetWindowPos(list,nullptr,area.left+pad,area.top+pad,w,h,flags|(count?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
+    InvalidateRect(control(GROUPPANEL),nullptr,FALSE);
 }
 void populate(int focus=-1,const vector<wstring>& select={}) {
     auto list=control(ICONS),groups=control(GROUPS);
@@ -123,12 +216,13 @@ void populate(int focus=-1,const vector<wstring>& select={}) {
         SendMessageW(groups,LB_SETITEMDATA,row,g.id);
         if(g.id==focus) SendMessageW(groups,LB_SETCURSEL,row,0);
     }
-    if(!SendMessageW(groups,LB_GETCOUNT,0,0)){
-        auto row=SendMessageW(groups,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"还没有桌面容器"));
-        SendMessageW(groups,LB_SETITEMDATA,row,0);
+    if(SendMessageW(groups,LB_GETCOUNT,0,0)>0){
+        if(groupId()<0)SendMessageW(groups,LB_SETCURSEL,0,0);
     }
-    if(groupId()<0) SendMessageW(groups,LB_SETCURSEL,0,0);
     SendMessageW(list,WM_SETREDRAW,TRUE,0); SendMessageW(groups,WM_SETREDRAW,TRUE,0);
+    layoutGroupPanel();
+    auto selectedRow=SendMessageW(groups,LB_GETCURSEL,0,0);
+    if(selectedRow!=LB_ERR)SendMessageW(groups,LB_SETCURSEL,selectedRow,0);
     InvalidateRect(list,nullptr,TRUE); InvalidateRect(groups,nullptr,TRUE);
     InvalidateRect(control(SIDEPREVIEW),nullptr,FALSE);InvalidateRect(control(HEADER),nullptr,FALSE);
     CheckDlgButton(mainWindow,AUTOMATIC,draft.automatic?BST_CHECKED:BST_UNCHECKED);
@@ -139,8 +233,8 @@ void refresh() {
     desktop=Desktop::read(); watch(desktop.window); populate(groupId(),selection);
 }
 void changed(int focus,const vector<wstring>& keys) {
-    dirty=true; populate(focus,keys);
-    status(L"有待应用的更改。点击「应用布局设置」更新桌面。");
+    dirty=layoutChanges(committed,draft).total()!=0; populate(focus,keys);
+    status(dirty?L"有待应用的更改。点击「应用布局设置」更新桌面。":L"布局设置与已保存的配置一致。");
 }
 void editGroup(bool create,const POINT* quick=nullptr) {
     auto keys=selected(); int id=groupId();
@@ -447,7 +541,12 @@ INT_PTR CALLBACK optionsDialog(HWND h,UINT msg,WPARAM wp,LPARAM) {
 }
 void startUpdateCheck() {
     if(updateCheck.valid())return;
-    std::packaged_task<updates::Result()> task([]{return updates::fetch();});
+    std::packaged_task<updates::Result()> task([]{
+#ifdef DESKANCHOR_TESTING
+        if(wcsstr(GetCommandLineW(),L"--simulate-old-version"))return updates::fetch({0,0,0});
+#endif
+        return updates::fetch();
+    });
     auto result=task.get_future();
     if(!SetTimer(mainWindow,updateTimer,150,nullptr))throw Error{L"无法开始更新检查，请重试。"};
     try{std::thread(std::move(task)).detach();}
@@ -455,14 +554,75 @@ void startUpdateCheck() {
     updateCheck=std::move(result);
     status(L"正在检查 GitHub 上的最新正式版…");
 }
+bool confirmApply(bool beforeUpdate=false){
+    auto next=draft;next.active=true;
+    auto changes=layoutChanges(committed,next);
+    if(!changes.total()){MessageBoxW(mainWindow,L"没有变更",L"应用布局设置",MB_OK|MB_ICONINFORMATION);return true;}
+    auto text=changes.description();
+    if(!committed.active)text+=L"\n桌面位置固定将启用。";
+    text+=beforeUpdate?L"\n\n应用这些更改并继续更新？":L"\n\n现在应用到桌面？";
+    if(MessageBoxW(mainWindow,text.c_str(),L"确认应用布局",MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDOK)return false;
+    return arrange(std::move(next),true,true);
+}
+struct UpdateDownload {
+    wstring version,target,error;
+    updates::DownloadProgress progress;
+    std::future<void> worker;
+};
+INT_PTR CALLBACK downloadDialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
+    auto job=reinterpret_cast<UpdateDownload*>(GetWindowLongPtrW(h,DWLP_USER));
+    if(msg==WM_INITDIALOG){
+        job=reinterpret_cast<UpdateDownload*>(lp);
+        SetWindowLongPtrW(h,DWLP_USER,lp);
+        SendDlgItemMessageW(h,DOWNLOADBAR,PBM_SETRANGE32,0,100);
+        try{
+            if(!SetTimer(h,1,100,nullptr))throw std::runtime_error("timer");
+            job->worker=std::async(std::launch::async,[job]{updates::download(job->version,job->target,job->progress);});
+        }catch(...){job->error=L"无法启动下载，请重试。";EndDialog(h,IDABORT);}
+        return TRUE;
+    }
+    if(!job)return FALSE;
+    if(msg==WM_CLOSE || (msg==WM_COMMAND && LOWORD(wp)==IDCANCEL)){
+        job->progress.cancel=true;
+        EnableWindow(GetDlgItem(h,IDCANCEL),FALSE);
+        SetDlgItemTextW(h,DOWNLOADTEXT,L"正在取消下载…");return TRUE;
+    }
+    if(msg==WM_TIMER && wp==1 && job->worker.valid()){
+        if(job->worker.wait_for(std::chrono::seconds(0))==std::future_status::ready){
+            try{job->worker.get();}catch(const Error& e){job->error=e.message;}catch(...){job->error=L"下载更新失败，请重试。";}
+            KillTimer(h,1);
+            EndDialog(h,job->progress.cancel?IDCANCEL:job->error.empty()?IDOK:IDABORT);
+        }else if(!job->progress.cancel){
+            DWORD bytes=job->progress.bytes,total=job->progress.total;
+            if(bytes){
+                auto text=L"正在下载 "+job->version+L" · "+std::to_wstring(bytes/1024)+L" KB";
+                if(total){text+=L" / "+std::to_wstring(total/1024)+L" KB";SendDlgItemMessageW(h,DOWNLOADBAR,PBM_SETPOS,100ull*bytes/total,0);}
+                SetDlgItemTextW(h,DOWNLOADTEXT,text.c_str());
+            }
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+void installUpdate(const wstring& version){
+    if(dirty && !confirmApply(true))return;
+    UpdateDownload job{version,store::path(L"DeskAnchor-update.msi")};
+    auto choice=DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(ID_DOWNLOAD),mainWindow,downloadDialog,reinterpret_cast<LPARAM>(&job));
+    if(choice==IDCANCEL){status(L"已取消更新。");return;}
+    try{
+        if(choice!=IDOK)throw Error{job.error.empty()?L"无法打开更新下载窗口。":job.error};
+        updates::launchInstaller(job.target);
+    }catch(const Error& e){status(e.message);MessageBoxW(mainWindow,e.message.c_str(),L"更新 DeskAnchor",MB_OK|MB_ICONWARNING);return;}
+    DestroyWindow(mainWindow);
+}
 void presentUpdate(const updates::Result& result) {
     using updates::State;
     auto current=updates::label(updates::installed);
     wstring title,body,action;
     switch(result.state){
     case State::available:
-        title=L"发现新版本 "+result.version;action=L"下载安装包";
-        body=L"当前版本为 "+current+L"。浏览器将下载 Windows x64 安装包。下载完成后，从托盘退出 DeskAnchor，再双击 MSI 安装。已有布局会保留。";break;
+        title=L"发现新版本 "+result.version;action=L"下载并安装";
+        body=L"当前版本为 "+current+L"。下载并校验完成后，DeskAnchor 将退出并打开安装向导。";break;
     case State::releasePage:
         title=L"发现新版本 "+result.version;action=L"打开发行页";
         body=L"当前版本为 "+current+L"。暂时无法确认安装包，可前往该版本的 GitHub 发行页查看下载。";break;
@@ -491,6 +651,7 @@ void presentUpdate(const updates::Result& result) {
         if(!action.empty())prompt+=L"\n\n"+action+L"？";
         if(MessageBoxW(mainWindow,prompt.c_str(),dialog.pszWindowTitle,action.empty()?MB_OK:MB_YESNO)==IDYES)choice=button.nButtonID;
     }
+    if(choice==button.nButtonID && result.state==State::available){installUpdate(result.version);return;}
     if(!action.empty() && choice==button.nButtonID &&
         reinterpret_cast<INT_PTR>(ShellExecuteW(mainWindow,L"open",result.url.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32){
         MessageBoxW(mainWindow,(L"无法打开默认浏览器。请访问：\n"+result.url).c_str(),L"检查更新",MB_OK|MB_ICONWARNING);
@@ -507,21 +668,26 @@ int menuChoice(int source,const POINT* rowPoint=nullptr) {
     }else if(source==ICONS){
         add(ASSIGN,L"加入所选容器",groupId()>0);add(EXCLUDE,L"移出容器");
         add(AUTORESET,L"跟随自动分类",draft.automatic);
+    }else if(source==LAYOUTMENU){
+        add(PAUSEFIX,L"暂停固定",committed.active);
+        add(RESTORE,L"撤销整理",GetFileAttributesW(store::path(L"previous.bin").c_str())!=INVALID_FILE_ATTRIBUTES);
     }else{
         add(UNIFYSTYLE,L"统一样式…");add(RUNOPTIONS,L"运行设置…");
-        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
-        add(REFRESH,L"刷新桌面图标");add(PAUSEFIX,L"暂停固定",committed.active);add(RESTORE,L"撤销上次整理");
         AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
         add(CHECKUPDATE,updateCheck.valid()?L"正在检查更新…":L"检查更新…",!updateCheck.valid());
     }
     POINT at{};
-    UINT align=TPM_LEFTALIGN;
+    UINT align=TPM_LEFTALIGN|TPM_TOPALIGN;
     if(rowPoint)at=*rowPoint;
     else{
         RECT rect{};GetWindowRect(control(source),&rect);
-        at={rect.right,rect.bottom+MulDiv(3,GetDpiForWindow(mainWindow),96)};align=TPM_RIGHTALIGN;
+        int gap=MulDiv(3,GetDpiForWindow(mainWindow),96);
+        at={rect.right,source==LAYOUTMENU?rect.top-gap:rect.bottom+gap};
+        align=TPM_RIGHTALIGN|(source==LAYOUTMENU?TPM_BOTTOMALIGN:TPM_TOPALIGN);
     }
-    auto item=TrackPopupMenu(menu,align|TPM_TOPALIGN|TPM_RETURNCMD|TPM_RIGHTBUTTON,at.x,at.y,0,mainWindow,nullptr);
+    if(source==LAYOUTMENU){tipMenu=menu;SetTimer(mainWindow,menuTipTimer,90,nullptr);}
+    auto item=TrackPopupMenu(menu,align|TPM_RETURNCMD|TPM_RIGHTBUTTON,at.x,at.y,0,mainWindow,nullptr);
+    if(source==LAYOUTMENU){KillTimer(mainWindow,menuTipTimer);hideMenuTip(mainWindow);tipMenu=nullptr;}
     DestroyMenu(menu);return item;
 }
 int groupRowMenu(LPARAM pos) {
@@ -575,16 +741,23 @@ int iconRowMenu(LPARAM pos) {
     return menuChoice(ICONS,&at);
 }
 void command(int id,int event) {
-    if(id==MOREMENU){id=menuChoice(id);if(!id)return;}
+    if(id==MOREMENU || id==LAYOUTMENU){id=menuChoice(id);if(!id)return;}
     auto keys=selected(); int group=groupId();
     switch(id) {
     case GROUPS: if(event==LBN_DBLCLK) editGroup(false); else buttons();
         InvalidateRect(control(SIDEPREVIEW),nullptr,FALSE);break;
-    case NEWGROUP: case IDOK: editGroup(true); break;
+    case NEWGROUP: editGroup(true); break;
+    case IDOK: if(GetFocus()==control(GROUPS) && groupId()>0)editGroup(false);break;
     case EDITGROUP: editGroup(false); break;
     case UNIFYSTYLE:unifiedStyle();break;
     case RUNOPTIONS:DialogBoxW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(ID_OPTIONS),mainWindow,optionsDialog);break;
     case CHECKUPDATE:startUpdateCheck();break;
+    case REPOSITORY:{
+        constexpr wchar_t repo[]=L"https://github.com/Xzillion/DeskAnchor";
+        if(reinterpret_cast<INT_PTR>(ShellExecuteW(mainWindow,L"open",repo,nullptr,nullptr,SW_SHOWNORMAL))<=32)
+            MessageBoxW(mainWindow,repo,L"无法打开 GitHub 仓库",MB_OK|MB_ICONINFORMATION);
+        break;
+    }
     case DELGROUP:
         if(group<=0)break;
         removeGroup(draft,group);
@@ -607,7 +780,7 @@ void command(int id,int event) {
     case RESTORE: {
         auto d=Desktop::read(); store::restore(d); pause(); refresh(); status(L"已还原上次手动应用前的图标位置，固定已暂停。"); break;
     }
-    case APPLY: arrange(draft,true,true); break;
+    case APPLY: confirmApply();break;
     case IDCANCEL: PostMessageW(mainWindow,WM_CLOSE,0,0); break;
     }
 }
@@ -632,10 +805,7 @@ void groupRow(DRAWITEMSTRUCT& d) {
     RECT rc=d.rcItem;float s=GetDpiForWindow(mainWindow)/96.f,w=float(rc.right-rc.left),h=float(rc.bottom-rc.top);
     SolidBrush white(Color::White);g.FillRectangle(&white,float(rc.left),float(rc.top),w,h);
     auto group=groupBy(static_cast<int>(d.itemData));
-    if(group==draft.groups.end() || d.itemID==UINT(-1)){
-        if(d.itemData==0)theme::label(g,L"还没有桌面容器",{rc.left+12*s,float(rc.top),w-20*s,h},13*s,theme::muted());
-        return;
-    }
+    if(group==draft.groups.end() || d.itemID==UINT(-1))return;
     bool chosen=d.itemState&ODS_SELECTED;
     if(chosen)theme::tile(g,{rc.left+3.f,rc.top+2.f,w-6,h-4},5*s,Color(255,231,239,255));
     auto c=group->border;
@@ -654,15 +824,32 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
     try {
         if(msg==WM_INITDIALOG) {
             mainWindow=h; addTray();drops.bind(h,readDrop,queueDrop,queuePreview,queuePosition,editDesktopContainer);
-            for(int id:{NEWGROUP,MOREMENU})SetWindowSubclass(control(id),theme::trackHover,1,0);
+
+            for(int id:{NEWGROUP,MOREMENU,REPOSITORY,REFRESH,APPLY,LAYOUTMENU})SetWindowSubclass(control(id),theme::trackHover,1,0);
             HWND tips=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,
                 CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,h,nullptr,GetModuleHandleW(nullptr),nullptr);
             if(tips){
                 TOOLINFOW tool{sizeof(tool)};tool.uFlags=TTF_IDISHWND|TTF_SUBCLASS;tool.hwnd=h;
-                tool.uId=reinterpret_cast<UINT_PTR>(control(MOREMENU));tool.lpszText=const_cast<wchar_t*>(L"更多操作");
+                tool.uId=reinterpret_cast<UINT_PTR>(control(MOREMENU));tool.lpszText=const_cast<wchar_t*>(L"设置");
                 SendMessageW(tips,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&tool));
+                tool.uId=reinterpret_cast<UINT_PTR>(control(REFRESH));tool.lpszText=const_cast<wchar_t*>(L"刷新桌面图标");
+                SendMessageW(tips,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&tool));
+                tool.uId=reinterpret_cast<UINT_PTR>(control(NEWGROUP));tool.lpszText=const_cast<wchar_t*>(L"新建容器");
+                SendMessageW(tips,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&tool));
+                tool.uId=reinterpret_cast<UINT_PTR>(control(REPOSITORY));tool.lpszText=const_cast<wchar_t*>(L"在 GitHub 上查看项目");
+                SendMessageW(tips,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&tool));
+                tool.uId=reinterpret_cast<UINT_PTR>(control(LAYOUTMENU));tool.lpszText=const_cast<wchar_t*>(L"布局操作");
+                SendMessageW(tips,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&tool));
+                SendMessageW(tips,TTM_SETMAXTIPWIDTH,0,MulDiv(280,GetDpiForWindow(h),96));
             }
-            SendMessageW(h,DM_SETDEFID,NEWGROUP,0);
+            menuTips=CreateWindowExW(WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT,TOOLTIPS_CLASSW,nullptr,
+                WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,0,0,0,0,h,nullptr,GetModuleHandleW(nullptr),nullptr);
+            for(int id:{PAUSEFIX,RESTORE}){
+                auto item=layoutMenuTool(h,id);SendMessageW(menuTips,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&item));
+            }
+            SendMessageW(menuTips,TTM_SETMAXTIPWIDTH,0,MulDiv(280,GetDpiForWindow(h),96));
+            layoutSectionHeadings();
+            layoutVersionLink();
             windowIcons(h);
             auto list=control(ICONS);
             ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);
@@ -693,6 +880,24 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             }else if(!busy)show();
             return TRUE;
         }
+        if(msg==WM_TIMER && wp==menuTipTimer){
+            RECT r{},first{};
+            if(tipMenu && GetMenuItemRect(nullptr,tipMenu,GetMenuItemCount(tipMenu)-1,&r) && GetMenuItemRect(nullptr,tipMenu,0,&first)){
+                POINT mouse{};GetCursorPos(&mouse);
+                UINT item=PtInRect(&first,mouse)?PAUSEFIX:PtInRect(&r,mouse)?RESTORE:0;
+                if(item!=tipCommand){hideMenuTip(h);tipCommand=item;tipSince=GetTickCount64();}
+                if(!item || tipVisible || GetTickCount64()-tipSince<400)return TRUE;
+                auto info=layoutMenuTool(h,tipCommand);
+                MONITORINFO monitor{sizeof(monitor)};GetMonitorInfoW(MonitorFromRect(&r,MONITOR_DEFAULTTONEAREST),&monitor);
+                int dpi=GetDpiForWindow(h),gap=MulDiv(6,dpi,96),w=MulDiv(300,dpi,96),height=MulDiv(68,dpi,96);
+                int x=std::max(int(monitor.rcWork.left),int(r.right)-w);
+                int y=r.bottom+gap+height<=monitor.rcWork.bottom?r.bottom+gap:first.top-height-gap;
+                SendMessageW(menuTips,TTM_TRACKPOSITION,0,MAKELPARAM(x,y));
+                SendMessageW(menuTips,TTM_TRACKACTIVATE,TRUE,reinterpret_cast<LPARAM>(&info));
+                tipVisible=true;
+            }
+            return TRUE;
+        }
         if(msg==WM_TIMER && wp==updateTimer){
             if(busy || !updateCheck.valid() || updateCheck.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return TRUE;
             KillTimer(h,updateTimer);
@@ -717,7 +922,7 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             return TRUE;
         }
         if(msg==WM_CTLCOLORDLG || msg==WM_CTLCOLORSTATIC){
-            if(msg==WM_CTLCOLORSTATIC){SetBkMode(reinterpret_cast<HDC>(wp),TRANSPARENT);SetTextColor(reinterpret_cast<HDC>(wp),RGB(48,63,85));}
+            if(msg==WM_CTLCOLORSTATIC){SetBkMode(reinterpret_cast<HDC>(wp),TRANSPARENT);auto id=GetDlgCtrlID(reinterpret_cast<HWND>(lp));SetTextColor(reinterpret_cast<HDC>(wp),id==APPVERSIONLABEL?RGB(111,119,130):id==ICONSELECTION?RGB(92,107,128):RGB(48,63,85));}
             return reinterpret_cast<INT_PTR>(theme::canvas());
         }
         if(msg==WM_MEASUREITEM && wp==GROUPS) {
@@ -731,7 +936,19 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
                 auto g=groupBy(groupId());
                 if(g!=draft.groups.end())drawPreview(di,*g,true);
                 else drawPreview(di,{100,L"新容器",L"",0,0,3},false);
-            }else if(wp==NEWGROUP || wp==MOREMENU)theme::headerButton(di,control(wp==NEWGROUP?MOREMENU:NEWGROUP),wp==MOREMENU);
+            }else if(wp==GROUPPANEL){
+                FillRect(di.hDC,&di.rcItem,GetSysColorBrush(COLOR_WINDOW));
+                FrameRect(di.hDC,&di.rcItem,GetSysColorBrush(COLOR_3DLIGHT));
+                if(SendMessageW(control(GROUPS),LB_GETCOUNT,0,0)==0){
+                    Gdiplus::Graphics g(di.hDC);g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+                    theme::label(g,L"没有容器",{0,0,float(di.rcItem.right),float(di.rcItem.bottom)},
+                        12.f*GetDpiForWindow(h)/96.f,Gdiplus::Color(255,111,119,130),false,Gdiplus::StringAlignmentCenter);
+                }
+            }else if(wp==REPOSITORY || wp==MOREMENU || wp==REFRESH || wp==NEWGROUP){
+                int icon=wp==REPOSITORY?ID_GITHUB_ICON:wp==MOREMENU?ID_GEAR_ICON:wp==NEWGROUP?ID_PLUS_ICON:ID_SYNC_ICON;
+                theme::iconButton(di,icon,wp==REPOSITORY?15:wp==MOREMENU?16:22);
+            }
+            else if(wp==APPLY || wp==LAYOUTMENU)theme::layoutButton(di,control(wp==APPLY?LAYOUTMENU:APPLY),wp==LAYOUTMENU);
             else if(di.CtlType==ODT_BUTTON)theme::button(di,false);
             else return FALSE;
             return TRUE;
@@ -760,7 +977,7 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             return TRUE;
         }
         if(msg==WM_DISPLAYCHANGE || msg==WM_SETTINGCHANGE || msg==WM_DPICHANGED) {
-            if(msg==WM_DPICHANGED)windowIcons(h);
+            if(msg==WM_DPICHANGED){windowIcons(h);PostMessageW(h,layoutPanelMessage,0,0);}
             retry=0; schedule(700);
             if(committed.active) SetTimer(h,recheck,2400,nullptr);
             return FALSE;
@@ -773,6 +990,7 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             try{arrange(committed,false,false);}catch(const Error& e){status(e.message);if(++retry<=3) schedule(1200*retry);}
             busy=false; return TRUE;
         }
+        if(msg==layoutPanelMessage){layoutGroupPanel();layoutSectionHeadings();layoutVersionLink();return TRUE;}
         if(msg==WM_CONTEXTMENU && (reinterpret_cast<HWND>(wp)==control(ICONS) || reinterpret_cast<HWND>(wp)==control(GROUPS))){
             if(!busy){
                 busy=true;
@@ -806,6 +1024,7 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             DestroyWindow(h); return TRUE;
         }
         if(msg==WM_DESTROY) {
+            if(sectionFont){DeleteObject(sectionFont);sectionFont=nullptr;}
             if(shellWatch) SHChangeNotifyDeregister(shellWatch);
             if(moveHook) UnhookWinEvent(moveHook); if(dragHook) UnhookWinEvent(dragHook);
             if(captureHook)UnhookWinEvent(captureHook);
@@ -816,7 +1035,7 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
 }
 }
 HWND createControlWindow(HINSTANCE instance) {
-    INITCOMMONCONTROLSEX ic{sizeof(ic),ICC_LISTVIEW_CLASSES|ICC_BAR_CLASSES|ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX ic{sizeof(ic),ICC_LISTVIEW_CLASSES|ICC_BAR_CLASSES|ICC_STANDARD_CLASSES|ICC_PROGRESS_CLASS};
     InitCommonControlsEx(&ic);
     WNDCLASSW wc{}; wc.lpfnWndProc=Frames::proc; wc.hInstance=instance; wc.lpszClassName=L"DeskAnchor.Frame";
     RegisterClassW(&wc);
@@ -875,7 +1094,10 @@ int runDeskAnchor(HINSTANCE instance,const wstring& suffix) {
         ShowWindow(h,((hidden || quick) && trayReady)?SW_HIDE:SW_SHOW);
         if(quick)PostMessageW(h,launchMessage,QUICKCREATE,MAKELPARAM(at.x,at.y));
         MSG m;
-        while(GetMessageW(&m,nullptr,0,0)>0) if(!IsDialogMessageW(h,&m)) {TranslateMessage(&m); DispatchMessageW(&m);}
+        while(GetMessageW(&m,nullptr,0,0)>0){
+            theme::observeInput(m);
+            if(!IsDialogMessageW(h,&m)){TranslateMessage(&m);DispatchMessageW(&m);}
+        }
     }
     desktop=Desktop{};for(auto& entry:appIcons)DestroyIcon(entry.second);appIcons.clear();
     Gdiplus::GdiplusShutdown(gdip); OleUninitialize(); if(mutex) CloseHandle(mutex);

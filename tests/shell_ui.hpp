@@ -143,6 +143,180 @@ void updateButtonUi(const updates::Result& expected){
     require(WaitForSingleObject(host.server,5000)==WAIT_OBJECT_0,L"退出测试窗口失败");
     passed("container and icon menus, selection state, More > Check for updates and result dialog");
 }
+void panelUi(){
+    auto rect=[](HWND h){RECT r{};GetWindowRect(h,&r);return r;};
+    auto tooltipContains=[](DWORD thread,const wchar_t* search){
+        for(HWND tip=nullptr;(tip=FindWindowExW(nullptr,tip,TOOLTIPS_CLASSW,nullptr));){
+            if(!IsWindowVisible(tip) || GetWindowThreadProcessId(tip,nullptr)!=thread)continue;
+            wchar_t caption[180]{};SendMessageW(tip,WM_GETTEXT,180,reinterpret_cast<LPARAM>(caption));
+            if(wstring(caption).find(search)!=wstring::npos)return true;
+        }
+        return false;
+    };
+    for(int count:{0,1,18}){
+        auto settings=defaults();
+        for(int i=0;i<count;++i)settings.groups.push_back({100+i,L"容器 "+std::to_wstring(i+1),L"",0,0,2});
+        store::save(settings);
+        ShellTestHost host;host.launch(L"",true);
+        eventually([&]{host.main=host.window(L"桌面分组");return host.main && IsWindowVisible(host.main);},L"无法打开布局测试窗口");
+        SetWindowPos(host.main,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE);SetForegroundWindow(host.main);
+        wchar_t version[32]{};GetDlgItemTextW(host.main,APPVERSIONLABEL,version,32);
+        auto repo=rect(GetDlgItem(host.main,REPOSITORY)),versionLabel=rect(GetDlgItem(host.main,APPVERSIONLABEL));
+        require(wstring(version)==L"v"+updates::label(updates::installed) && versionLabel.left>=repo.right &&
+            abs((versionLabel.top+versionLabel.bottom)-(repo.top+repo.bottom))<=1,L"GitHub 版本号或对齐错误");
+        HWND list=GetDlgItem(host.main,GROUPS),button=GetDlgItem(host.main,NEWGROUP);
+        auto pane=rect(GetDlgItem(host.main,GROUPPANEL)),add=rect(button),rows=rect(list);
+        require(rect(GetDlgItem(host.main,AUTOMATIC)).right==pane.right,L"自动分组与容器列表右边缘未对齐");
+        auto heading=rect(GetDlgItem(host.main,ICONHEADING));
+        HWND refresh=GetDlgItem(host.main,REFRESH);
+        auto refreshBounds=rect(refresh);
+        auto selection=rect(GetDlgItem(host.main,ICONSELECTION));
+        require(selection.right==rect(GetDlgItem(host.main,ICONS)).right,L"已选数量没有对齐图标列表右边缘");
+        require(selection.top==heading.top && selection.bottom==heading.bottom && selection.top==refreshBounds.top &&
+            selection.bottom==refreshBounds.bottom,L"标题、刷新图标和已选数量未垂直居中");
+        require(refreshBounds.left>=heading.right && refreshBounds.left-heading.right<=MulDiv(4,GetDpiForWindow(host.main),96),L"刷新按钮没有紧邻标题");
+        require(SendMessageW(list,LB_GETCOUNT,0,0)==count,L"容器列表的行数错误");
+        auto groupHeading=rect(GetDlgItem(host.main,GROUPHEADING));
+        require(IsWindowVisible(button) && add.top==refreshBounds.top && add.bottom==refreshBounds.bottom &&
+            add.left-groupHeading.right==refreshBounds.left-heading.right,L"新建图标没有紧邻容器标题或未与刷新对齐");
+        if(!count){
+            require(!IsWindowVisible(list) && add.bottom<pane.top,L"空列表中出现了重复入口");
+            auto apply=GetDlgItem(host.main,APPLY);
+            PostMessageW(apply,BM_CLICK,0,0);
+            HWND confirm{};eventually([&]{return (confirm=host.window(L"确认应用布局"))!=nullptr;},L"应用前没有确认");
+            require(FindWindowExW(confirm,nullptr,L"Static",L"本次将应用 1 项配置变更。\n全局设置：1\n桌面位置固定将启用。\n\n现在应用到桌面？")!=nullptr,L"确认未显示准确的配置变更数");
+            host.closeDialog(confirm,IDCANCEL);
+            require(!store::load().active,L"取消仍然应用了更改");
+            PostMessageW(apply,BM_CLICK,0,0);
+            eventually([&]{return (confirm=host.window(L"确认应用布局"))!=nullptr;},L"未再次显示确认");
+            host.closeDialog(confirm,IDOK);
+            eventually([&]{return store::load().active;},L"确认后未应用布局");
+            PostMessageW(apply,BM_CLICK,0,0);
+            HWND notice{};eventually([&]{return (notice=host.window(L"应用布局设置"))!=nullptr;},L"零变更时没有弹出提示");
+            eventually([&]{return IsWindowVisible(notice) && !IsWindowEnabled(host.main) && !host.window(L"确认应用布局");},L"零变更时未显示独立信息弹窗");
+            host.closeDialog(notice,IDOK);
+            PostMessageW(GetDlgItem(host.main,LAYOUTMENU),BM_CLICK,0,0);
+            auto thread=GetWindowThreadProcessId(host.main,nullptr);
+            HWND popup{};RECT undoRect{};
+            eventually([&]{
+                popup=ShellTestHost::windowForThread(thread,L"#32768");
+                if(!popup || !IsWindowVisible(popup))return false;
+                auto menu=reinterpret_cast<HMENU>(SendMessageW(popup,MN_GETHMENU,0,0));
+                return menu && GetMenuItemRect(nullptr,menu,1,&undoRect);
+            },L"布局菜单未显示撤销项");
+            POINT prior{};GetCursorPos(&prior);
+            struct RestorePoint{POINT p;~RestorePoint(){SetCursorPos(p.x,p.y);}} restore{prior};
+            for(int row:{0,1}){
+                auto menu=reinterpret_cast<HMENU>(SendMessageW(popup,MN_GETHMENU,0,0));
+                RECT item{};require(GetMenuItemRect(nullptr,menu,row,&item)!=FALSE,L"读取布局菜单项失败");
+                SetCursorPos((item.left+item.right)/2,(item.top+item.bottom)/2);
+                eventually([&]{return tooltipContains(thread,row?L"恢复上次整理前的图标位置":L"暂停自动定位");},L"切换布局菜单项后未显示对应说明");
+            }
+            ShellTestHost::chooseOpenMenu(host.main,L"暂停固定");
+            eventually([&]{return !store::load().active;},L"布局菜单没有暂停固定");
+            auto pixels=[&]{
+                auto frame=rect(host.main),buttonRect=rect(refresh);
+                int width=frame.right-frame.left,height=frame.bottom-frame.top;
+                BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+                info.bmiHeader.biWidth=width;info.bmiHeader.biHeight=-height;
+                info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
+                void* data{};HDC dc=CreateCompatibleDC(nullptr);
+                auto bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&data,nullptr,0);
+                auto old=SelectObject(dc,bitmap);
+                bool drawn=PrintWindow(host.main,dc,PW_RENDERFULLCONTENT);GdiFlush();
+                std::vector<DWORD> image;
+                for(int y=buttonRect.top;y<buttonRect.bottom;++y){
+                    auto line=static_cast<DWORD*>(data)+(y-frame.top)*width+buttonRect.left-frame.left;
+                    image.insert(image.end(),line,line+buttonRect.right-buttonRect.left);
+                }
+                SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);
+                require(drawn && std::adjacent_find(image.begin(),image.end(),std::not_equal_to<DWORD>())!=image.end(),L"未能读取刷新图标像素");
+                return image;
+            };
+            SetCursorPos(pane.left+2,pane.top+2);delay(220);
+            auto before=pixels();
+            SendMessageW(refresh,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(4,4));
+            SendMessageW(refresh,WM_LBUTTONUP,0,MAKELPARAM(4,4));
+            delay(220);
+            require(before==pixels(),L"鼠标点击后图标残留选中或焦点边框");
+        }else{
+            require(IsWindowVisible(list) && SendMessageW(list,LB_GETITEMDATA,count-1,0)>0,L"容器列表末行无效");
+        }
+        if(!count){
+            POINT saved{};GetCursorPos(&saved);
+            SetCursorPos((add.left+add.right)/2,(add.top+add.bottom)/2);
+            auto thread=GetWindowThreadProcessId(host.main,nullptr);
+            bool found=false;
+            for(int i=0;i<50 && !found;++i){
+                delay(50);found=tooltipContains(thread,L"新建容器");
+            }
+            SetCursorPos(saved.x,saved.y);require(found,L"加号没有显示新建容器提示");
+        }
+        PostMessageW(button,BM_CLICK,0,0);
+        HWND editor=nullptr;eventually([&]{return (editor=host.window(L"新建桌面容器"))!=nullptr;},L"新建入口未打开编辑器");
+        host.closeDialog(editor,IDCANCEL);
+    }
+    passed("panel: header plus and tooltip, empty and populated list, apply confirmation/cancel/no changes, both menu tips, refresh focus pixels");
+}
+void updateHandoffUi(){
+    store::save(defaults());
+    ShellTestHost host;host.launch(L"--simulate-old-version",true);
+    eventually([&]{host.main=host.window(L"桌面分组");return host.main && IsWindowVisible(host.main);},L"找不到更新测试窗口");
+    host.selectMenu(MOREMENU,L"检查更新…");
+    HWND prompt=nullptr;
+    for(int i=0;i<450 && !prompt;++i){delay(100);prompt=host.window(L"DeskAnchor · 检查更新");}
+    wchar_t state[160]{};
+    SendDlgItemMessageW(host.main,STATUS,WM_GETTEXT,160,reinterpret_cast<LPARAM>(state));
+    if(!prompt || wstring(state).find(L"发现新版本 ")!=0)throw Error{L"未出现可用更新："+wstring(state)};
+    PostMessageW(prompt,TDM_CLICK_BUTTON,100,0);
+    require(WaitForSingleObject(host.server,90000)==WAIT_OBJECT_0,L"更新未能退出应用并交接安装");
+    require(GetFileAttributesW(store::path(L"DeskAnchor-update.msi").c_str())!=INVALID_FILE_ATTRIBUTES,L"下载的安装包缺失");
+    DWORD installerPid=0;
+    HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+    PROCESSENTRY32W entry{sizeof(entry)};
+    if(snapshot!=INVALID_HANDLE_VALUE){
+        if(Process32FirstW(snapshot,&entry))do{
+            if(entry.th32ParentProcessID==host.pid && !_wcsicmp(entry.szExeFile,L"msiexec.exe"))installerPid=entry.th32ProcessID;
+        }while(Process32NextW(snapshot,&entry));
+        CloseHandle(snapshot);
+    }
+    require(installerPid!=0,L"未找到测试进程启动的 Windows Installer");
+    HANDLE process=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,installerPid);
+    require(process!=nullptr,L"无法检查安装向导");
+    HWND wizard{};
+    auto byPid=[](HWND w,LPARAM arg)->BOOL{
+        auto target=reinterpret_cast<std::pair<DWORD,HWND>*>(arg);DWORD pid=0;GetWindowThreadProcessId(w,&pid);
+        if(pid==target->first && IsWindowVisible(w) && IsWindowEnabled(w)){target->second=w;return FALSE;}
+        return TRUE;
+    };
+    std::pair<DWORD,HWND> window{installerPid,nullptr};
+    eventually([&]{EnumWindows(byPid,reinterpret_cast<LPARAM>(&window));return (wizard=window.second)!=nullptr;},L"未显示安装向导");
+    // Cancel at the welcome page without changing the installed application.
+    for(int n=0;n<160 && WaitForSingleObject(process,100)==WAIT_TIMEOUT;++n){
+        window.second=nullptr;EnumWindows(byPid,reinterpret_cast<LPARAM>(&window));
+        if(window.second){
+            HWND yes=GetDlgItem(window.second,IDYES);
+            if(yes)PostMessageW(yes,BM_CLICK,0,0);
+            else {
+                auto clickCancelOrFinish=[](HWND child,LPARAM)->BOOL{
+                    wchar_t cls[40]{},caption[128]{};GetClassNameW(child,cls,40);
+                    if(wcscmp(cls,L"Button") || !IsWindowVisible(child) || !IsWindowEnabled(child))return TRUE;
+                    DWORD_PTR length{};
+                    SendMessageTimeoutW(child,WM_GETTEXT,128,reinterpret_cast<LPARAM>(caption),SMTO_ABORTIFHUNG,500,&length);
+                    if(!wcsncmp(caption,L"是",1) || !wcsncmp(caption,L"完成",2) || !wcsncmp(caption,L"取消",2)){
+                        PostMessageW(child,BM_CLICK,0,0);return FALSE;
+                    }
+                    return TRUE;
+                };
+                EnumChildWindows(window.second,clickCancelOrFinish,0);
+            }
+        }
+    }
+    DWORD code=0;GetExitCodeProcess(process,&code);CloseHandle(process);
+    require(code==ERROR_INSTALL_USEREXIT,L"安装向导未按预期取消");
+    DeleteFileW(store::path(L"DeskAnchor-update.msi").c_str());
+    passed("update handoff: available release, user confirmation, native download, verified package, installer process started and app exited");
+}
 void shellUi(){
     ShellTestHost host;
     auto before=Desktop::read();DWORD flags{};check(before.view->GetCurrentFolderFlags(&flags),L"无法读取桌面排列选项");

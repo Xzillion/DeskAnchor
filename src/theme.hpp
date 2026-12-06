@@ -3,6 +3,7 @@
 #include <commctrl.h>
 #include <gdiplus.h>
 #include <algorithm>
+#include <cmath>
 
 namespace theme {
 using namespace Gdiplus;
@@ -32,8 +33,21 @@ inline void gridGlyph(Graphics& g,REAL x,REAL y,REAL size,Color c) {
     for(int k=0;k<4;++k) tile(g,{x+(k%2)*(size-u),y+(k/2)*(size-u),u,u},u*.24f,c);
 }
 inline constexpr wchar_t hoverProperty[]=L"DeskAnchor.ButtonHover";
+inline thread_local bool keyboardNavigation=false;
+inline void observeInput(const MSG& m){
+    if(m.message==WM_KEYDOWN || m.message==WM_SYSKEYDOWN)keyboardNavigation=true;
+    else if(m.message==WM_LBUTTONDOWN || m.message==WM_RBUTTONDOWN)keyboardNavigation=false;
+}
+inline bool keyboardFocus(const DRAWITEMSTRUCT& d){
+    return keyboardNavigation && (d.itemState&ODS_FOCUS) && !(d.itemState&ODS_NOFOCUSRECT);
+}
 inline LRESULT CALLBACK trackHover(HWND h,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR) {
-    if(msg==WM_MOUSEMOVE && !GetPropW(h,hoverProperty)){
+    if(msg==WM_LBUTTONDOWN){
+        keyboardNavigation=false;
+        SendMessageW(GetParent(h),WM_CHANGEUISTATE,MAKEWPARAM(UIS_SET,UISF_HIDEFOCUS),0);
+    }else if(msg==WM_KEYDOWN){
+        keyboardNavigation=true;
+    }else if(msg==WM_MOUSEMOVE && !GetPropW(h,hoverProperty)){
         TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,h,0};
         if(TrackMouseEvent(&track)){SetPropW(h,hoverProperty,reinterpret_cast<HANDLE>(1));InvalidateRect(h,nullptr,FALSE);}
     }else if(msg==WM_MOUSELEAVE){
@@ -41,37 +55,55 @@ inline LRESULT CALLBACK trackHover(HWND h,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR 
     }else if(msg==WM_NCDESTROY){RemovePropW(h,hoverProperty);RemoveWindowSubclass(h,trackHover,id);}
     return DefSubclassProc(h,msg,wp,lp);
 }
-inline void headerButton(DRAWITEMSTRUCT& d,HWND adjacent,bool more) {
-    Graphics g(d.hDC);g.SetSmoothingMode(SmoothingModeAntiAlias);
-    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-    g.Clear(Color(255,246,248,252));
-    RECT peer{};GetClientRect(adjacent,&peer);
+inline void layoutButton(DRAWITEMSTRUCT& d,HWND peer,bool arrow) {
+    Graphics g(d.hDC);g.SetSmoothingMode(SmoothingModeAntiAlias);g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+    RECT other{};GetClientRect(peer,&other);
     REAL s=GetDpiForWindow(d.hwndItem)/96.f,w=REAL(d.rcItem.right),h=REAL(d.rcItem.bottom);
-    REAL peerWidth=REAL(peer.right),left=more?-peerWidth:0;
-    GraphicsPath shell;rounded(shell,left+.5f,1.f,w+peerWidth-1,h-2,8*s);
-    SolidBrush surface(Color(255,254,255,255));g.FillPath(&surface,&shell);
-    bool hot=GetPropW(d.hwndItem,hoverProperty)!=nullptr;
-    if(hot || (d.itemState&ODS_SELECTED)){
-        auto state=g.Save();g.SetClip(&shell);
-        SolidBrush over((d.itemState&ODS_SELECTED)?Color(255,225,234,248):Color(255,237,243,252));
-        g.FillRectangle(&over,0.f,0.f,w,h);g.Restore(state);
-    }
-    Pen outline(Color(255,208,217,230),1.f*s);g.DrawPath(&outline,&shell);
-    if(more){
-        Pen separator(Color(255,218,225,235),s);g.DrawLine(&separator,.5f,h*.24f,.5f,h*.76f);
-        SolidBrush dot(Color(255,73,87,111));
-        for(int i=-1;i<=1;++i)g.FillEllipse(&dot,w/2+(i*4.8f-1.35f)*s,h/2-1.35f*s,2.7f*s,2.7f*s);
-    }else{
-        wchar_t caption[40]{};GetWindowTextW(d.hwndItem,caption,40);
-        REAL start=(w-74*s)/2,mid=h/2;
-        Pen plus(Color(255,62,99,167),1.7f*s);
-        plus.SetStartCap(LineCapRound);plus.SetEndCap(LineCapRound);
-        g.DrawLine(&plus,start,mid,start+10*s,mid);g.DrawLine(&plus,start+5*s,mid-5*s,start+5*s,mid+5*s);
-        label(g,caption,{start+18*s,0,w-start-20*s,h},13.5f*s,ink());
-    }
-    if((d.itemState&ODS_FOCUS) && !(d.itemState&ODS_NOFOCUSRECT)){
+    g.Clear(Color(255,246,248,252));
+    auto fill=(d.itemState&ODS_SELECTED)?Color(255,40,68,150):
+        GetPropW(d.hwndItem,hoverProperty)?Color(255,51,82,173):Color(255,59,94,184);
+    tile(g,{arrow?.5f-other.right:.5f,1,w+other.right-1,h-2},6*s,fill);
+    if(arrow){
+        Pen line(Color(100,255,255,255),s);g.DrawLine(&line,0.f,h*.29f,0.f,h*.71f);
+        Pen chevron(Color::White,1.6f*s);chevron.SetStartCap(LineCapRound);chevron.SetEndCap(LineCapRound);
+        PointF pts[]={{w/2-3.4f*s,h/2-1.4f*s},{w/2,h/2+1.8f*s},{w/2+3.4f*s,h/2-1.4f*s}};
+        g.DrawLines(&chevron,pts,3);
+    }else label(g,L"应用布局设置",{2*s,0,w-2*s,h},13*s,Color::White,false,StringAlignmentCenter);
+    if(keyboardFocus(d)){
         RECT box=d.rcItem;InflateRect(&box,-4,-4);DrawFocusRect(d.hDC,&box);
     }
+}
+inline void toolbarGlyph(Graphics& g,int resource,REAL x,REAL y,REAL side,Color color){
+    auto module=GetModuleHandleW(nullptr);
+    auto data=FindResourceW(module,MAKEINTRESOURCEW(resource),RT_RCDATA);
+    // SVG viewBox, point count and fill rule precede the native cubic path.
+    if(!data)return;
+    auto words=static_cast<const DWORD*>(LockResource(LoadResource(module,data)));
+    DWORD bytes=SizeofResource(module,data);
+    if(!words || bytes<12 || !words[0] || !words[1] || words[1]>(bytes-12)/9)return;
+    auto points=reinterpret_cast<const PointF*>(words+3);
+    auto types=reinterpret_cast<const BYTE*>(points+words[1]);
+    GraphicsPath path(points,types,static_cast<int>(words[1]),words[2]?FillModeWinding:FillModeAlternate);
+    auto state=g.Save();
+    g.TranslateTransform(x,y);
+    g.ScaleTransform(side/words[0],side/words[0]);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    SolidBrush ink(color);
+    g.FillPath(&ink,&path);
+    g.Restore(state);
+}
+inline void iconButton(DRAWITEMSTRUCT& d,int resource,int size){
+    Graphics g(d.hDC);g.SetSmoothingMode(SmoothingModeAntiAlias);
+    REAL s=GetDpiForWindow(d.hwndItem)/96.f,w=REAL(d.rcItem.right),h=REAL(d.rcItem.bottom);
+    g.Clear(Color(255,246,248,252));
+    bool pressed=(d.itemState&ODS_SELECTED)!=0,hot=GetPropW(d.hwndItem,hoverProperty)!=nullptr;
+    REAL hit=std::min({w-2,h-2,28*s});
+    if(hot || pressed || keyboardFocus(d))
+        tile(g,{(w-hit)/2,(h-hit)/2,hit,hit},5*s,pressed?Color(255,219,229,243):Color(255,232,238,247),
+            keyboardFocus(d)?blue():Color(0,0,0,0));
+    REAL side=REAL(MulDiv(size,GetDpiForWindow(d.hwndItem),96));
+    Color color=pressed?Color(255,40,72,131):hot?Color(255,45,88,156):Color(255,65,84,106);
+    toolbarGlyph(g,resource,std::round((w-side)/2),std::round((h-side)/2),side,color);
 }
 inline void button(DRAWITEMSTRUCT& d,bool primary=false,COLORREF* swatch=nullptr) {
     Graphics g(d.hDC);g.SetSmoothingMode(SmoothingModeAntiAlias);
