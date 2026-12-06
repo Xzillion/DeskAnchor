@@ -253,6 +253,55 @@ struct ControlTest {
         while(!done)delay(15);
     }
 };
+void rowMenuUi(){
+    auto settings=defaults();
+    settings.groups.push_back({100,L"右键测试",L"",0,0,2});
+    store::save(settings);
+    ControlTest ui;
+    HWND list=GetDlgItem(ui.h,ICONS);
+    require(ListView_GetItemCount(list)>=3,L"行菜单实测需要三个桌面图标");
+    ShowWindow(ui.h,SW_SHOW);SetForegroundWindow(ui.h);
+    SetWindowPos(ui.h,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
+    POINT original{};GetCursorPos(&original);
+    struct RestoreCursor{POINT p;~RestoreCursor(){SetCursorPos(p.x,p.y);}} restore{original};
+    auto rightClick=[&](POINT at){
+        ClientToScreen(list,&at);SetCursorPos(at.x,at.y);
+        require(WindowFromPoint(at)==list,L"列表被其他窗口遮挡");
+        INPUT input[2]{};input[0].type=input[1].type=INPUT_MOUSE;
+        input[0].mi.dwFlags=MOUSEEVENTF_RIGHTDOWN;input[1].mi.dwFlags=MOUSEEVENTF_RIGHTUP;
+        require(SendInput(2,input,sizeof(INPUT))==2,L"右键输入失败");
+    };
+    auto rowClick=[&](int row,int col,const wchar_t* cmd){
+        RECT r{};require(ListView_GetSubItemRect(list,row,col,LVIR_LABEL,&r),L"获取应用行位置失败");
+        rightClick({r.left+8,(r.top+r.bottom)/2});
+        ShellTestHost::chooseOpenMenu(ui.h,cmd);
+    };
+    auto group=[&](int row){wchar_t name[80]{};ListView_GetItemText(list,row,1,name,80);return wstring(name);};
+    ListView_SetItemState(list,0,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+    ListView_SetItemState(list,1,LVIS_SELECTED,LVIS_SELECTED);
+    rowClick(1,1,L"加入所选容器");
+    eventually([&]{return group(0)==L"右键测试" && group(1)==L"右键测试" && group(2)==L"未分组";},L"右键已选行时丢失多选或改错了行");
+    rowClick(2,0,L"加入所选容器");
+    eventually([&]{return ListView_GetSelectedCount(list)==1 && group(2)==L"右键测试";},L"右键未选行未切换到目标");
+    // Open the real Windows keyboard context menu on the remaining selection.
+    INPUT key[2]{};key[0].type=key[1].type=INPUT_KEYBOARD;key[0].ki.wVk=key[1].ki.wVk=VK_APPS;
+    key[1].ki.dwFlags=KEYEVENTF_KEYUP;require(SendInput(2,key,sizeof(INPUT))==2,L"菜单键输入失败");
+    ShellTestHost::chooseOpenMenu(ui.h,L"移出容器");
+    eventually([&]{return group(2)==L"未分组" && group(0)==L"右键测试" && group(1)==L"右键测试";},L"键盘菜单处理错误");
+    CheckDlgButton(ui.h,AUTOMATIC,BST_CHECKED);ui.click(AUTOMATIC);
+    SendMessageW(ui.h,WM_NEXTDLGCTL,reinterpret_cast<WPARAM>(list),TRUE);
+    INPUT shortcut[4]{};for(auto& k:shortcut)k.type=INPUT_KEYBOARD;
+    shortcut[0].ki.wVk=shortcut[3].ki.wVk=VK_SHIFT;shortcut[1].ki.wVk=shortcut[2].ki.wVk=VK_F10;
+    shortcut[2].ki.dwFlags=shortcut[3].ki.dwFlags=KEYEVENTF_KEYUP;
+    require(SendInput(4,shortcut,sizeof(INPUT))==4,L"Shift+F10 输入失败");
+    ShellTestHost::chooseOpenMenu(ui.h,L"跟随自动分类");
+    eventually([&]{auto name=group(2);return !name.empty() && name!=L"未分组" && name!=L"右键测试" && group(1)==L"右键测试";},L"跟随自动分类未更新目标行");
+    while(ListView_GetItemCount(list)>3)ListView_DeleteItem(list,3);
+    RECT client{};GetClientRect(list,&client);rightClick({10,client.bottom-12});delay(200);
+    GUITHREADINFO info{sizeof(info)};
+    require(GetGUIThreadInfo(GetWindowThreadProcessId(list,nullptr),&info) && !(info.flags&GUI_POPUPMENUMODE),L"列表空白处不应显示行菜单");
+    passed("native row context menu: both columns, multi-selection, unselected target, Apps key, Shift+F10, all three actions and blank space");
+}
 // Use the actual Explorer icon as the drag source. Hit-test its accessible name
 // and the receiving window before sending input, and restore the desktop view.
 void dragIcon(Desktop& d,Icon& icon,layout::Point destination,const vector<wstring>& also={}) {
@@ -528,6 +577,7 @@ int wmain(int argc,wchar_t** argv) {
             printf("PASS installed %ls, latest %ls\n",updates::label(updates::installed).c_str(),local.version.c_str());
             updateButtonUi(local);
         }
+        if(argc==2 && wcscmp(argv[1],L"--row-menu")==0)rowMenuUi();
         if(argc==2 && wcscmp(argv[1],L"--live")==0)live();
         if(argc==2 && wcscmp(argv[1],L"--shell-ui")==0)shellUi();}
     catch(const Error& e){char message[2048]{};WideCharToMultiByte(CP_UTF8,0,e.message.c_str(),-1,message,sizeof(message),nullptr,nullptr);

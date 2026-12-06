@@ -88,7 +88,6 @@ vector<wstring> selected() {
 void buttons() {
     int count=ListView_GetSelectedCount(control(ICONS));
     EnableWindow(control(GROUPMENU),groupId()>0);
-    EnableWindow(control(ICONMENU),count>0);
     auto heading=count?L"桌面图标  ·  已选 "+std::to_wstring(count)+L" 项":wstring(L"桌面图标");
     SetDlgItemTextW(mainWindow,ICONHEADING,heading.c_str());
 }
@@ -498,15 +497,15 @@ void presentUpdate(const updates::Result& result) {
         MessageBoxW(mainWindow,(L"无法打开默认浏览器。请访问：\n"+result.url).c_str(),L"检查更新",MB_OK|MB_ICONWARNING);
     }
 }
-int menuChoice(int button) {
+int menuChoice(int source,const POINT* rowPoint=nullptr) {
     HMENU menu=CreatePopupMenu();
     if(!menu)throw Error{L"无法打开操作菜单。"};
     auto add=[&](int id,const wchar_t* text,bool enabled=true){
         AppendMenuW(menu,MF_STRING|(enabled?MF_ENABLED:MF_GRAYED),id,text);
     };
-    if(button==GROUPMENU){
+    if(source==GROUPMENU){
         add(EDITGROUP,L"编辑容器…");add(DELGROUP,L"删除容器");
-    }else if(button==ICONMENU){
+    }else if(source==ICONS){
         add(ASSIGN,L"加入所选容器",groupId()>0);add(EXCLUDE,L"移出容器");
         add(AUTORESET,L"跟随自动分类",draft.automatic);
     }else{
@@ -516,13 +515,43 @@ int menuChoice(int button) {
         AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
         add(CHECKUPDATE,updateCheck.valid()?L"正在检查更新…":L"检查更新…",!updateCheck.valid());
     }
-    RECT rect{};GetWindowRect(control(button),&rect);
-    auto item=TrackPopupMenu(menu,TPM_RIGHTALIGN|TPM_TOPALIGN|TPM_RETURNCMD|TPM_RIGHTBUTTON,
-                             rect.right,rect.bottom+MulDiv(3,GetDpiForWindow(mainWindow),96),0,mainWindow,nullptr);
+    POINT at{};
+    UINT align=TPM_LEFTALIGN;
+    if(rowPoint)at=*rowPoint;
+    else{
+        RECT rect{};GetWindowRect(control(source),&rect);
+        at={rect.right,rect.bottom+MulDiv(3,GetDpiForWindow(mainWindow),96)};align=TPM_RIGHTALIGN;
+    }
+    auto item=TrackPopupMenu(menu,align|TPM_TOPALIGN|TPM_RETURNCMD|TPM_RIGHTBUTTON,at.x,at.y,0,mainWindow,nullptr);
     DestroyMenu(menu);return item;
 }
+int iconRowMenu(LPARAM pos) {
+    HWND list=control(ICONS);
+    POINT at{GET_X_LPARAM(pos),GET_Y_LPARAM(pos)};
+    int row=-1;
+    if(at.x==-1 && at.y==-1){
+        row=ListView_GetNextItem(list,-1,LVNI_FOCUSED);
+        if(ListView_GetSelectedCount(list) && (row<0 || !ListView_GetItemState(list,row,LVIS_SELECTED)))
+            row=ListView_GetNextItem(list,-1,LVNI_SELECTED);
+        if(row<0)return 0;
+        ListView_EnsureVisible(list,row,FALSE);
+        RECT label{};if(!ListView_GetItemRect(list,row,&label,LVIR_LABEL))return 0;
+        at={label.left,label.bottom};ClientToScreen(list,&at);
+    }else{
+        LVHITTESTINFO hit{};hit.pt=at;ScreenToClient(list,&hit.pt);
+        row=ListView_SubItemHitTest(list,&hit);
+        if(row<0)return 0;
+    }
+    SetFocus(list);
+    if(!ListView_GetItemState(list,row,LVIS_SELECTED)){
+        ListView_SetItemState(list,-1,0,LVIS_SELECTED);
+        ListView_SetSelectionMark(list,row);
+    }
+    ListView_SetItemState(list,row,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+    return menuChoice(ICONS,&at);
+}
 void command(int id,int event) {
-    if(id==MOREMENU || id==GROUPMENU || id==ICONMENU){id=menuChoice(id);if(!id)return;}
+    if(id==MOREMENU || id==GROUPMENU){id=menuChoice(id);if(!id)return;}
     auto keys=selected(); int group=groupId();
     switch(id) {
     case GROUPS: if(event==LBN_DBLCLK) editGroup(false); else buttons();
@@ -601,7 +630,7 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
     try {
         if(msg==WM_INITDIALOG) {
             mainWindow=h; addTray();drops.bind(h,readDrop,queueDrop,queuePreview,queuePosition,editDesktopContainer);
-            for(int id:{NEWGROUP,MOREMENU,GROUPMENU,ICONMENU})SetWindowSubclass(control(id),theme::trackHover,1,0);
+            for(int id:{NEWGROUP,MOREMENU,GROUPMENU})SetWindowSubclass(control(id),theme::trackHover,1,0);
             HWND tips=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,
                 CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,h,nullptr,GetModuleHandleW(nullptr),nullptr);
             if(tips){
@@ -679,7 +708,7 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
                 if(g!=draft.groups.end())drawPreview(di,*g,true);
                 else drawPreview(di,{100,L"新容器",L"",0,0,3},false);
             }else if(wp==NEWGROUP || wp==MOREMENU)theme::headerButton(di,control(wp==NEWGROUP?MOREMENU:NEWGROUP),wp==MOREMENU);
-            else if(wp==GROUPMENU || wp==ICONMENU)theme::menuButton(di);
+            else if(wp==GROUPMENU)theme::menuButton(di);
             else if(di.CtlType==ODT_BUTTON)theme::button(di,false);
             else return FALSE;
             return TRUE;
@@ -720,6 +749,14 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
             busy=true;
             try{arrange(committed,false,false);}catch(const Error& e){status(e.message);if(++retry<=3) schedule(1200*retry);}
             busy=false; return TRUE;
+        }
+        if(msg==WM_CONTEXTMENU && reinterpret_cast<HWND>(wp)==control(ICONS)){
+            if(!busy){
+                busy=true;
+                try{int choice=iconRowMenu(lp);if(choice)command(choice,0);}catch(...){busy=false;throw;}
+                busy=false;
+            }
+            return TRUE;
         }
         if(msg==WM_COMMAND && LOWORD(wp)!=EXITAPP && !busy) {
             busy=true; try{command(LOWORD(wp),HIWORD(wp));}catch(...){busy=false;throw;} busy=false; return TRUE;

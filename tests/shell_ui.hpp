@@ -46,6 +46,9 @@ struct ShellTestHost {
         HWND sender=GetDlgItem(main,controlId);
         require(sender && IsWindowEnabled(sender),L"缺少可用的菜单入口");
         PostMessageW(sender,BM_CLICK,0,0);
+        chooseOpenMenu(main,itemName);
+    }
+    static void chooseOpenMenu(HWND main,const wchar_t* itemName){
         ComPtr<IAccessible> accessible;
         HWND popup{};
         long count=0;
@@ -54,7 +57,7 @@ struct ShellTestHost {
             return popup && IsWindowVisible(popup) &&
                 SUCCEEDED(AccessibleObjectFromWindow(popup,OBJID_CLIENT,IID_IAccessible,reinterpret_cast<void**>(accessible.ReleaseAndGetAddressOf()))) &&
                 accessible && SUCCEEDED(accessible->get_accChildCount(&count)) && count>0;
-        },L"操作菜单未显示");
+        },(L"操作菜单未显示："+wstring(itemName)).c_str());
         for(long i=1;i<=count;++i){
             VARIANT item{};item.vt=VT_I4;item.lVal=i;
             BSTR name{};accessible->get_accName(item,&name);
@@ -105,7 +108,6 @@ void updateButtonUi(const updates::Result& expected){
     auto settings=defaults();settings.groups.push_back({100,L"测试容器",L"",0,0,2});store::save(settings);
     ShellTestHost host;host.launch(L"",true);
     eventually([&]{host.main=host.window(L"桌面分组");return host.main && IsWindowVisible(host.main);},L"未找到测试主窗口");
-    require(!IsWindowEnabled(GetDlgItem(host.main,ICONMENU)),L"未选图标时图标菜单应禁用");
     host.selectMenu(GROUPMENU,L"编辑容器…");
     HWND editor=nullptr;eventually([&]{return (editor=host.window(L"容器设置"))!=nullptr;},L"容器菜单未打开编辑器");
     host.closeDialog(editor,IDCANCEL);
@@ -113,8 +115,8 @@ void updateButtonUi(const updates::Result& expected){
     bool hasIcons=SendMessageW(list,LVM_GETITEMCOUNT,0,0)>0;
     if(hasIcons){
         SendMessageW(list,WM_KEYDOWN,VK_HOME,0);
-        eventually([&]{return IsWindowEnabled(GetDlgItem(host.main,ICONMENU));},L"已选图标时菜单未启用");
-        host.selectMenu(ICONMENU,L"加入所选容器");
+        PostMessageW(list,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(list),-1);
+        ShellTestHost::chooseOpenMenu(host.main,L"加入所选容器");
     }
     HWND button=GetDlgItem(host.main,MOREMENU);
     host.selectMenu(MOREMENU,L"检查更新…");
